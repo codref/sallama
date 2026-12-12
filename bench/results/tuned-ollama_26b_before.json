@@ -1,0 +1,237 @@
+{
+  "summary": {
+    "label": "tuned-ollama_26b_before",
+    "model": "gemma4:26b",
+    "controller_model": "gemma4:26b",
+    "sallm": "/tmp/claude-1000/-home-operatore-projects-sallm-server/d6b26e90-aea9-4c37-a485-204b6c3243bb/scratchpad/before/src/sallm",
+    "turns": 20,
+    "total_prompt_tokens": 73046,
+    "total_reused_tokens": 0,
+    "reused_pct": 0.0,
+    "total_prompt_ms": 11713,
+    "total_wall_s": 45.6,
+    "log_matched": 20
+  },
+  "turns": [
+    {
+      "turn": 1,
+      "prompt_tokens": 1634,
+      "prompt_ms": 340,
+      "gen_tokens": 157,
+      "gen_ms": 1231,
+      "wall_s": 1.59,
+      "omitted_messages": 0,
+      "reused_tokens": 0,
+      "reused_pct": 0.0
+    },
+    {
+      "turn": 2,
+      "prompt_tokens": 1795,
+      "prompt_ms": 364,
+      "gen_tokens": 219,
+      "gen_ms": 1728,
+      "wall_s": 2.11,
+      "omitted_messages": 0,
+      "reused_tokens": 0,
+      "reused_pct": 0.0
+    },
+    {
+      "turn": 3,
+      "prompt_tokens": 2053,
+      "prompt_ms": 425,
+      "gen_tokens": 198,
+      "gen_ms": 1568,
+      "wall_s": 2.01,
+      "omitted_messages": 0,
+      "reused_tokens": 0,
+      "reused_pct": 0.0
+    },
+    {
+      "turn": 4,
+      "prompt_tokens": 2261,
+      "prompt_ms": 433,
+      "gen_tokens": 75,
+      "gen_ms": 592,
+      "wall_s": 1.04,
+      "omitted_messages": 0,
+      "reused_tokens": 0,
+      "reused_pct": 0.0
+    },
+    {
+      "turn": 5,
+      "prompt_tokens": 2364,
+      "prompt_ms": 448,
+      "gen_tokens": 184,
+      "gen_ms": 1458,
+      "wall_s": 1.92,
+      "omitted_messages": 0,
+      "reused_tokens": 0,
+      "reused_pct": 0.0
+    },
+    {
+      "turn": 6,
+      "prompt_tokens": 2552,
+      "prompt_ms": 450,
+      "gen_tokens": 211,
+      "gen_ms": 1678,
+      "wall_s": 2.15,
+      "omitted_messages": 0,
+      "reused_tokens": 0,
+      "reused_pct": 0.0
+    },
+    {
+      "turn": 7,
+      "prompt_tokens": 2796,
+      "prompt_ms": 478,
+      "gen_tokens": 266,
+      "gen_ms": 2122,
+      "wall_s": 2.62,
+      "omitted_messages": 0,
+      "reused_tokens": 0,
+      "reused_pct": 0.0
+    },
+    {
+      "turn": 8,
+      "prompt_tokens": 3081,
+      "prompt_ms": 537,
+      "gen_tokens": 224,
+      "gen_ms": 1787,
+      "wall_s": 2.34,
+      "omitted_messages": 0,
+      "reused_tokens": 0,
+      "reused_pct": 0.0
+    },
+    {
+      "turn": 9,
+      "prompt_tokens": 3326,
+      "prompt_ms": 561,
+      "gen_tokens": 175,
+      "gen_ms": 1396,
+      "wall_s": 1.98,
+      "omitted_messages": 0,
+      "reused_tokens": 0,
+      "reused_pct": 0.0
+    },
+    {
+      "turn": 10,
+      "prompt_tokens": 3509,
+      "prompt_ms": 564,
+      "gen_tokens": 128,
+      "gen_ms": 1021,
+      "wall_s": 1.61,
+      "omitted_messages": 0,
+      "reused_tokens": 0,
+      "reused_pct": 0.0
+    },
+    {
+      "turn": 11,
+      "prompt_tokens": 3672,
+      "prompt_ms": 577,
+      "gen_tokens": 300,
+      "gen_ms": 2403,
+      "wall_s": 3.0,
+      "omitted_messages": 0,
+      "reused_tokens": 0,
+      "reused_pct": 0.0
+    },
+    {
+      "turn": 12,
+      "prompt_tokens": 3990,
+      "prompt_ms": 614,
+      "gen_tokens": 215,
+      "gen_ms": 1725,
+      "wall_s": 2.36,
+      "omitted_messages": 0,
+      "reused_tokens": 0,
+      "reused_pct": 0.0
+    },
+    {
+      "turn": 13,
+      "prompt_tokens": 4219,
+      "prompt_ms": 660,
+      "gen_tokens": 256,
+      "gen_ms": 2059,
+      "wall_s": 2.74,
+      "omitted_messages": 0,
+      "reused_tokens": 0,
+      "reused_pct": 0.0
+    },
+    {
+      "turn": 14,
+      "prompt_tokens": 4487,
+      "prompt_ms": 682,
+      "gen_tokens": 218,
+      "gen_ms": 1758,
+      "wall_s": 2.47,
+      "omitted_messages": 0,
+      "reused_tokens": 0,
+      "reused_pct": 0.0
+    },
+    {
+      "turn": 15,
+      "prompt_tokens": 4735,
+      "prompt_ms": 706,
+      "gen_tokens": 246,
+      "gen_ms": 1987,
+      "wall_s": 2.72,
+      "omitted_messages": 0,
+      "reused_tokens": 0,
+      "reused_pct": 0.0
+    },
+    {
+      "turn": 16,
+      "prompt_tokens": 4995,
+      "prompt_ms": 739,
+      "gen_tokens": 211,
+      "gen_ms": 1704,
+      "wall_s": 2.47,
+      "omitted_messages": 0,
+      "reused_tokens": 0,
+      "reused_pct": 0.0
+    },
+    {
+      "turn": 17,
+      "prompt_tokens": 5228,
+      "prompt_ms": 771,
+      "gen_tokens": 199,
+      "gen_ms": 1608,
+      "wall_s": 2.41,
+      "omitted_messages": 0,
+      "reused_tokens": 0,
+      "reused_pct": 0.0
+    },
+    {
+      "turn": 18,
+      "prompt_tokens": 5440,
+      "prompt_ms": 782,
+      "gen_tokens": 247,
+      "gen_ms": 2000,
+      "wall_s": 2.81,
+      "omitted_messages": 0,
+      "reused_tokens": 0,
+      "reused_pct": 0.0
+    },
+    {
+      "turn": 19,
+      "prompt_tokens": 5539,
+      "prompt_ms": 800,
+      "gen_tokens": 273,
+      "gen_ms": 2215,
+      "wall_s": 3.05,
+      "omitted_messages": 2,
+      "reused_tokens": 0,
+      "reused_pct": 0.0
+    },
+    {
+      "turn": 20,
+      "prompt_tokens": 5370,
+      "prompt_ms": 782,
+      "gen_tokens": 167,
+      "gen_ms": 1351,
+      "wall_s": 2.16,
+      "omitted_messages": 6,
+      "reused_tokens": 0,
+      "reused_pct": 0.0
+    }
+  ]
+}
