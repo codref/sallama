@@ -98,6 +98,14 @@ def validate_scheduler(key: str, value):
         if gb < 0:
             raise ValueError(f"{key} must not be negative")
         return int(gb) if gb == int(gb) else gb
+    if kind == "int":
+        try:
+            n = int(str(value).strip())
+        except ValueError:
+            raise ValueError(f"{key} must be a whole number") from None
+        if n < 0:
+            raise ValueError(f"{key} must not be negative")
+        return n
     if kind == "priority":
         return check_priority(value)
     raise AssertionError(kind)

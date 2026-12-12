@@ -299,7 +299,7 @@ def test_parking_moves_to_disk_and_expires(tmp_path):
         await p.park("b:1", "f2", E(p.slot_dir("b:1", "f2"), 100))
 
     asyncio.run(go())
-    p.entries["a:1"].saved_at -= 10
+    p.entries["a:1"].slots[0].saved_at -= 10
     p.sweep(cooldown=60, ram_budget=150)
     assert p.entries["a:1"].on_disk and not p.entries["b:1"].on_disk  # oldest moved
     assert (tmp_path / "disk" / "a_1" / "f1" / "slot0.bin").exists()

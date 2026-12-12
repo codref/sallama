@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 
-from . import __version__, chat, gguf
+from . import __version__, chat, gguf, sessions
 from .config import Settings, load_settings
 from .engine import EngineError, InputTooLong, UpstreamError
 from .gpu import vram_by_pid
@@ -103,26 +103,46 @@ def _with_system(store: Store, model: Model, messages: list) -> list:
     return messages
 
 
+def _session(body: dict) -> sessions.Session | None:
+    """The conversation a chat or completion request belongs to (slot affinity)."""
+    info = current_request.get()
+    header = info.session_header if info else None
+    limit = body.get("max_tokens") or body.get("max_completion_tokens") or body.get("n_predict")
+    if isinstance(body.get("messages"), list):
+        return sessions.from_messages(header, body["messages"], limit)
+    if isinstance(body.get("prompt"), str):
+        return sessions.from_prompt(header, body["prompt"], limit)
+    return None
+
+
+def _usage_tokens(usage: dict | None) -> int:
+    """Prompt + reply tokens: what the request left in its slot."""
+    usage = usage or {}
+    if "prompt_tokens" not in usage:
+        return -1
+    return int(usage.get("prompt_tokens") or 0) + int(usage.get("completion_tokens") or 0)
+
+
 async def _open_stream(manager: ModelManager, name: str, keep_alive, path: str, body: dict):
     """Load the model and open a streamed request to it.
 
-    Returns (exit stack, response, load seconds). Load and request errors
-    raise here, so they become a proper HTTP error; the caller closes the
-    stack when the stream ends, which also releases the model.
+    Returns (exit stack, response, load seconds, lease). Load and request
+    errors raise here, so they become a proper HTTP error; the caller closes
+    the stack when the stream ends, which also releases the model.
     """
     stack = contextlib.AsyncExitStack()
     requested_at = time.time()
     try:
-        loaded = await stack.enter_async_context(manager.use(name, keep_alive))
-        engine = loaded.engine
+        lease = await stack.enter_async_context(manager.use(name, keep_alive, session=_session(body)))
+        engine = lease.engine
         load_s = engine.load_seconds if engine.loaded_at >= requested_at else 0.0
-        resp = await stack.enter_async_context(engine.stream(path, body))
+        resp = await stack.enter_async_context(engine.stream(path, lease.body(body)))
     except BaseException as exc:
         await stack.aclose()
         if isinstance(exc, Exception) and not isinstance(exc, ModelNotFound):
             manager.stats.request(name, ok=False, error=str(exc)[:300])
         raise
-    return stack, resp, load_s
+    return stack, resp, load_s, lease
 
 
 async def _load_only(manager: ModelManager, name: str, keep_alive) -> tuple[float, str]:
@@ -159,8 +179,12 @@ async def ollama_reply(
     manager: ModelManager, name: str, path: str, up: dict, *, stream: bool, generate: bool, keep_alive
 ):
     """Run a streamed upstream request; answer in Ollama's format."""
-    stack, resp, load_s = await _open_stream(manager, name, keep_alive, path, up)
+    stack, resp, load_s, lease = await _open_stream(manager, name, keep_alive, path, up)
     conv = chat.OllamaStream(name, generate=generate, load_seconds=load_s)
+
+    async def close() -> None:
+        lease.tokens = _usage_tokens(conv.usage)
+        await stack.aclose()
 
     def record(error: str = "") -> None:
         st = conv.stats()
@@ -178,7 +202,7 @@ async def ollama_reply(
             record(str(exc)[:300])
             raise
         finally:
-            await stack.aclose()
+            await close()
         record()
         return JSONResponse(conv.whole())
 
@@ -194,7 +218,7 @@ async def ollama_reply(
             error = str(exc)[:300]
             yield json.dumps({"error": str(exc)}) + "\n"
         finally:
-            await stack.aclose()
+            await close()
             record(error)
 
     return StreamingResponse(lines(), media_type="application/x-ndjson")
@@ -293,6 +317,7 @@ class _WhoIsAsking:
             addr=(scope.get("client") or ("",))[0] or "",
             user_agent=headers.get("user-agent", ""),
             header=headers.get("x-sallm-priority"),
+            session_header=headers.get("x-session-id"),
         )
         token = current_request.set(info)
         try:
@@ -601,15 +626,16 @@ def create_app(
 
         if not up.get("stream"):
             try:
-                async with manager.use(name, keep_alive) as loaded:
-                    reply = await loaded.engine.request(path, up)
+                async with manager.use(name, keep_alive, session=_session(up)) as lease:
+                    reply = await lease.engine.request(path, lease.body(up))
+                    lease.tokens = _usage_tokens(reply.get("usage"))
             except Exception as exc:
                 record(None, str(exc)[:300])
                 raise
             record(reply)
             return JSONResponse(reply)
 
-        stack, resp, _ = await _open_stream(manager, name, keep_alive, path, up)
+        stack, resp, _, lease = await _open_stream(manager, name, keep_alive, path, up)
 
         async def passthrough():
             tail = b""  # the last event carries usage and timings
@@ -622,8 +648,10 @@ def create_app(
                 error = str(exc)[:300]
                 raise
             finally:
+                last = _last_stats(tail)
+                lease.tokens = _usage_tokens((last or {}).get("usage"))
                 await stack.aclose()
-                record(_last_stats(tail), error)
+                record(last, error)
 
         return StreamingResponse(passthrough(), media_type="text/event-stream")
 
@@ -642,7 +670,8 @@ def create_app(
         body = await _json(request)
         name = _name_from(body)
         store.get(name)
-        async with manager.use(name, body.pop("keep_alive", None)) as loaded:
-            return JSONResponse(await loaded.engine.request(f"/v1/{rest}", {**body, "model": name}))
+        keep_alive = body.pop("keep_alive", None)
+        async with manager.use(name, keep_alive, session=_session(body)) as lease:
+            return JSONResponse(await lease.engine.request(f"/v1/{rest}", lease.body({**body, "model": name})))
 
     return app

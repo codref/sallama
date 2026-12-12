@@ -29,6 +29,8 @@ class Event:
     priority: str = ""
     client: str = ""
     wait_s: float = 0.0  # queued before it ran (load and slot)
+    slot: int = -1  # engine slot (session affinity); -1 none
+    restored: int = 0  # tokens of its parked cache restored before it ran
 
 
 @dataclass
@@ -45,10 +47,13 @@ class Stats:
                 prompt_tokens: int = 0, cached_tokens: int = -1, gen_tokens: int = 0, gen_ms: float = 0.0,
                 priority: str = "", client: str = "", wait_s: float = 0.0) -> None:
         info = current_request.get()
+        slot, restored = -1, 0
         if info is not None:  # the HTTP request being served
             priority, client, wait_s = priority or info.priority, client or info.label, wait_s or info.wait_s
+            slot = info.slot if info.slot is not None else -1
+            restored = info.restored
         self.add(Event(time.time(), model, "request", ok, seconds, prompt_tokens, cached_tokens,
-                       gen_tokens, gen_ms, error, priority, client, round(wait_s, 3)))
+                       gen_tokens, gen_ms, error, priority, client, round(wait_s, 3), slot, restored))
 
     def unload(self, model: str, reason: str) -> None:
         self.add(Event(time.time(), model, "unload", error=reason))

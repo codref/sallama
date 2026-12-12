@@ -96,8 +96,12 @@ class RequestInfo:
     addr: str = ""
     user_agent: str = ""
     header: str | None = None  # X-Sallm-Priority
+    session_header: str | None = None  # X-Session-Id
     priority: str = ""  # decided by the scheduler
     wait_s: float = 0.0  # queued before running
+    session: str = ""  # conversation key (sessions.py), chat requests only
+    slot: int | None = None  # engine slot it ran in
+    restored: int = 0  # tokens of its parked cache restored before it ran
 
     @property
     def label(self) -> str:

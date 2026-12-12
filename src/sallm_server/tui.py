@@ -23,7 +23,9 @@ from textual.widgets import (
     Button, DataTable, Footer, Input, Label, ProgressBar, RichLog, Select, Static, TabbedContent, TabPane,
 )
 
+from . import tui_theme as T
 from .config import Settings
+from .tui_theme import PRIO_STYLE, TEMP_STYLE, label, sep, tag
 
 
 def _quiet_on_exit(fn):
@@ -74,8 +76,8 @@ def duration(seconds: float | None) -> str:
 def bar(used: float, total: float, width: int = 20) -> Text:
     frac = used / total if total else 0.0
     filled = round(frac * width)
-    style = "green" if frac < 0.7 else "yellow" if frac < 0.9 else "red"
-    return Text("█" * filled, style=style) + Text("░" * (width - filled), style="grey37")
+    style = T.OK if frac < 0.7 else T.WARN if frac < 0.9 else T.BAD
+    return Text("▰" * filled, style=style) + Text("▱" * (width - filled), style=T.RULE)
 
 
 # ── admin client ─────────────────────────────────────────────────────────────
@@ -113,11 +115,12 @@ class Confirm(ModalScreen[bool]):
         self.question = question
 
     def compose(self) -> ComposeResult:
-        with Vertical(classes="dialog"):
+        with Vertical(classes="dialog") as box:
+            box.border_title = "// CONFIRM"
             yield Label(self.question)
             with Horizontal(classes="buttons"):
-                yield Button("Yes", variant="error", id="yes")
-                yield Button("No", id="no")
+                yield Button("YES", variant="error", id="yes")
+                yield Button("NO", id="no")
 
     @on(Button.Pressed)
     def done(self, event: Button.Pressed) -> None:
@@ -132,12 +135,13 @@ class AskText(ModalScreen[str | None]):
         self.question, self.placeholder = question, placeholder
 
     def compose(self) -> ComposeResult:
-        with Vertical(classes="dialog"):
+        with Vertical(classes="dialog") as box:
+            box.border_title = "// INPUT"
             yield Label(self.question)
             yield Input(placeholder=self.placeholder)
             with Horizontal(classes="buttons"):
                 yield Button("OK", variant="primary", id="ok")
-                yield Button("Cancel", id="cancel")
+                yield Button("CANCEL", id="cancel")
 
     @on(Input.Submitted)
     def submitted(self, event: Input.Submitted) -> None:
@@ -156,14 +160,8 @@ EDITABLE = [
     ("priority", "class of its requests: speech, interactive, helper or batch"),
 ]
 
-PRIO_STYLE = {"speech": "bold magenta", "interactive": "bold green", "helper": "cyan", "batch": "grey62"}
-
-
 def prio(p: str | None) -> Text:
     return Text(p or "-", style=PRIO_STYLE.get(p or "", ""))
-
-
-TEMP_STYLE = {"hot": "bold red", "warm": "yellow", "cold": "grey50"}
 
 
 def clock(ts: float) -> str:
@@ -183,11 +181,13 @@ class EditModel(ModalScreen[dict | None]):
 
     def compose(self) -> ComposeResult:
         own, eff = self.model.get("overrides") or {}, self.model.get("settings") or {}
-        with Vertical(classes="dialog wide"):
-            yield Label(f"[b]{self.model['name']}[/b] · {self.model['kind']} · empty field = default")
+        with Vertical(classes="dialog wide") as box:
+            box.border_title = "// EDIT MODEL"
+            yield Label(Text.assemble((self.model["name"], f"bold {T.NEON}"), " ", tag(self.model["kind"]),
+                                      ("   empty field = default", T.MUTED)))
             with Grid(classes="form"):
                 for key, help_text in EDITABLE:
-                    yield Label(key)
+                    yield Label(key.upper())
                     value = own.get(key)
                     shown = "" if value is None else str(value)
                     default = eff.get(key)
@@ -196,8 +196,8 @@ class EditModel(ModalScreen[dict | None]):
             yield Label("device, ctx_size, parallel apply on next load (r reloads); keep_alive, priority at once.",
                         classes="hint")
             with Horizontal(classes="buttons"):
-                yield Button("Save", variant="primary", id="save")
-                yield Button("Cancel", id="cancel")
+                yield Button("SAVE", variant="primary", id="save")
+                yield Button("CANCEL", id="cancel")
 
     @on(Button.Pressed)
     def pressed(self, event: Button.Pressed) -> None:
@@ -218,30 +218,73 @@ class EditModel(ModalScreen[dict | None]):
 
 class SallmTop(App):
     TITLE = "sallm-server"
-    CSS = """
-    #status { height: 1; padding: 0 1; background: $boost; }
-    #gpus { height: auto; padding: 1 1 0 1; }
-    #recent { height: 1; padding: 0 1; color: $text-muted; }
-    #warm { height: auto; max-height: 6; padding: 0 1; }
-    #reqbar { height: auto; }
-    #reqbar Input { width: 40; }
-    #knobs { height: auto; max-height: 12; }
-    #rules { height: 1fr; }
-    .section { padding: 1 1 0 1; text-style: bold; }
-    DataTable { height: 1fr; }
-    #pull { height: auto; display: none; padding: 0 1; }
-    #pull.active { display: block; }
-    #logbar { height: auto; }
-    #logbar Select { width: 50; }
-    RichLog { height: 1fr; }
-    .dialog { width: 70; height: auto; padding: 1 2; border: thick $accent; background: $surface; }
-    .dialog.wide { width: 90; }
-    .form { grid-size: 2; grid-columns: 14 1fr; grid-rows: 3; height: auto; margin: 1 0; }
-    .form Label { padding: 1 0; }
-    .hint { color: $text-muted; }
-    .buttons { height: auto; align-horizontal: right; margin-top: 1; }
-    .buttons Button { margin-left: 1; }
-    ModalScreen { align: center middle; }
+    CSS = f"""
+    Screen {{ background: {T.PAGE}; overflow: hidden; }}
+    TabbedContent {{ height: 1fr; }}
+    #status {{ height: 2; padding: 0 1; background: {T.PANEL}; border-bottom: hkey {T.NEON} 55%; }}
+    #gpus {{ height: auto; padding: 1 1 0 1; }}
+    #recent {{ height: 1; padding: 0 1; color: $text-muted; }}
+    #warm {{ height: auto; max-height: 6; padding: 0 1; }}
+    #reqbar {{ height: auto; }}
+    #reqbar Input {{ width: 40; }}
+    #knobs {{ height: auto; max-height: 12; }}
+    #rules {{ height: 1fr; }}
+    .section {{ padding: 1 1 0 1; }}
+
+    Tabs {{ background: {T.PANEL}; }}
+    Tab {{ color: {T.DIM}; text-style: none; padding: 0 2; }}
+    Tab:hover {{ color: {T.TEXT}; }}
+    Tab.-active {{ color: {T.NEON}; text-style: bold; }}
+    Tabs:focus Tab.-active {{ background: {T.NEON} 10%; }}
+    Tabs Underline > .underline--bar {{ color: {T.NEON}; background: {T.RULE}; }}
+
+    DataTable {{ height: 1fr; background: {T.PAGE}; scrollbar-size-vertical: 1; }}
+    DataTable > .datatable--header {{ background: {T.PANEL}; color: {T.NEON}; text-style: bold; }}
+    DataTable > .datatable--header-hover {{ background: {T.PANEL}; }}
+    DataTable:focus > .datatable--cursor {{ background: {T.FILL}; color: #ffffff; text-style: bold; }}
+    DataTable > .datatable--cursor {{ background: {T.FILL} 45%; color: {T.TEXT}; }}
+    DataTable > .datatable--hover {{ background: {T.NEON} 6%; }}
+
+    #pull {{ height: auto; display: none; padding: 0 1; }}
+    #pull.active {{ display: block; }}
+    ProgressBar Bar > .bar--bar {{ color: {T.NEON}; background: {T.RULE}; }}
+    ProgressBar Bar > .bar--complete {{ color: {T.TOXIC}; }}
+    #logbar {{ height: auto; }}
+    #logbar Select {{ width: 50; }}
+    RichLog {{ height: 1fr; background: {T.PAGE}; }}
+
+    Input {{ background: {T.RAISED}; border: tall {T.NEON} 28%; }}
+    Input:focus {{ border: tall {T.NEON}; }}
+    Input > .input--placeholder {{ color: {T.DIM} 70%; }}
+    SelectCurrent {{ background: {T.RAISED}; border: tall {T.NEON} 28%; }}
+    Select:focus > SelectCurrent {{ border: tall {T.NEON}; }}
+    SelectOverlay {{ background: {T.PANEL}; border: solid {T.NEON} 55%; }}
+
+    Button {{ background: {T.NEON} 6%; color: {T.TEXT}; border: tall {T.NEON} 28%; text-style: bold;
+              min-width: 10; height: 3; }}
+    Button:hover {{ background: {T.NEON} 14%; border: tall {T.NEON} 85%; }}
+    Button:focus {{ border: tall {T.NEON}; text-style: bold; }}
+    Button.-active {{ background: {T.NEON} 22%; border: tall {T.NEON}; }}
+    Button.-primary {{ color: {T.NEON}; border: tall {T.NEON} 70%; }}
+    Button.-primary:hover, Button.-primary:focus {{ background: {T.NEON} 14%; border: tall {T.NEON}; }}
+    Button.-error {{ color: {T.RED}; background: {T.RED} 8%; border: tall {T.RED} 60%; }}
+    Button.-error:hover, Button.-error:focus {{ background: {T.RED} 16%; border: tall {T.RED}; }}
+
+    .dialog {{ width: 70; height: auto; padding: 1 2; background: {T.PAGE};
+               border: solid {T.NEON} 85%; border-title-color: {T.HOT}; border-title-style: bold; }}
+    .dialog.wide {{ width: 90; }}
+    .form {{ grid-size: 2; grid-columns: 14 1fr; grid-rows: 3; height: auto; margin: 1 0; }}
+    .form Label {{ padding: 1 0; color: {T.DIM}; text-style: bold; }}
+    .hint {{ color: $text-muted; }}
+    .buttons {{ height: auto; align-horizontal: right; margin-top: 1; }}
+    .buttons Button {{ margin-left: 1; }}
+    ModalScreen {{ align: center middle; background: {T.VOID} 70%; }}
+
+    Footer {{ background: {T.PANEL}; }}
+    Toast {{ background: {T.PANEL}; border-left: outer {T.NEON}; }}
+    Toast.-error {{ border-left: outer {T.RED}; }}
+    Toast.-warning {{ border-left: outer {T.VOLT}; }}
+    Tooltip {{ background: {T.PANEL}; color: {T.TEXT}; border: round {T.NEON} 60%; }}
     """
     BINDINGS = [
         Binding("1", "tab('overview')", "Overview"),
@@ -263,36 +306,39 @@ class SallmTop(App):
 
     def __init__(self, settings: Settings, transport: httpx.AsyncBaseTransport | None = None):
         super().__init__()
+        self.register_theme(T.PAWN)
+        self.theme = T.THEME_NAME
         self.admin = Admin(settings, transport)
         self.models: list[dict] = []
         self.loaded: list[dict] = []
         self.log_source = ""
 
     def compose(self) -> ComposeResult:
-        yield Static("connecting…", id="status")
+        yield Static(Text("♟ // SALLM-SERVER   connecting…", style=T.NEON), id="status")
         with TabbedContent(initial="overview"):
-            with TabPane("Overview", id="overview"):
+            with TabPane("OVERVIEW", id="overview"):
                 yield Static(id="gpus")
-                yield DataTable(id="loaded", cursor_type="row", zebra_stripes=True)
+                yield DataTable(id="loaded", cursor_type="row")
                 yield Static(id="warm")
                 yield Static(id="recent")
-            with TabPane("Models", id="models"):
+            with TabPane("MODELS", id="models"):
                 with Vertical(id="pull"):
                     yield Label("", id="pull_label")
                     yield ProgressBar(id="pull_bar", show_eta=False)
-                yield DataTable(id="store", cursor_type="row", zebra_stripes=True)
-            with TabPane("Requests", id="requests"):
+                yield DataTable(id="store", cursor_type="row")
+            with TabPane("REQUESTS", id="requests"):
                 with Horizontal(id="reqbar"):
                     yield Input(placeholder="filter: model or client", id="reqfilter")
-                yield DataTable(id="reqs", cursor_type="row", zebra_stripes=True)
-            with TabPane("Config", id="config"):
-                yield Static("Scheduler  (e edits the selected value)", classes="section")
+                yield DataTable(id="reqs", cursor_type="row")
+            with TabPane("CONFIG", id="config"):
+                yield Static(label("Scheduler", "e edits the selected value"), classes="section")
                 yield DataTable(id="knobs", cursor_type="row")
-                yield Static("Priority rules  (a adds, x removes; first match wins, client rules before model rules)",
+                yield Static(label("Priority rules",
+                                   "a adds · x removes · first match wins · client rules before model rules"),
                              classes="section")
-                yield DataTable(id="rules", cursor_type="row", zebra_stripes=True)
+                yield DataTable(id="rules", cursor_type="row")
                 yield Static(id="pins")
-            with TabPane("Logs", id="logs"):
+            with TabPane("LOGS", id="logs"):
                 with Horizontal(id="logbar"):
                     yield Select([("server", "")], value="", allow_blank=False, id="logsel")
                 yield RichLog(id="log", wrap=False, highlight=False, max_lines=2000)
@@ -305,7 +351,7 @@ class SallmTop(App):
         self.query_one("#store", DataTable).add_columns(
             "MODEL", "KIND", "SIZE", "TEMP", "PIN", "PRIO", "DEVICE", "CTX", "SLOTS", "KEEP", "CHANGED")
         self.query_one("#reqs", DataTable).add_columns(
-            "TIME", "CLIENT", "MODEL", "PRIO", "PROMPT", "REUSED", "WAIT", "TIME", "TOK/S", "RESULT")
+            "TIME", "CLIENT", "MODEL", "PRIO", "SLOT", "PROMPT", "REUSED", "WAIT", "TIME", "TOK/S", "RESULT")
         self.query_one("#knobs", DataTable).add_columns("SETTING", "VALUE", "MEANING")
         self.query_one("#rules", DataTable).add_columns("#", "CLIENT", "ADDRESS", "USER AGENT", "MODEL", "CLASS")
         self.knob_rows: list[str] = []
@@ -326,11 +372,14 @@ class SallmTop(App):
         try:
             st = await self.admin.call("GET", "/admin/state")
         except AdminError as exc:
-            status.update(Text(f"✗ {exc} — retrying", style="bold red"))
+            status.update(Text.assemble(("♟ // SALLM-SERVER   ", f"bold {T.NEON}"),
+                                        (f"✗ LINK DOWN — {exc} — retrying", f"bold {T.BAD}")))
             return
         up = duration(st["now"] - st["started_at"])
         config = st["config_path"].replace(str(Path.home()), "~", 1)
-        line = Text.assemble(("sallm-server ", "bold"), f"{st['version']} · up {up} · {st['listen']} · config {config}")
+        line = Text.assemble(("♟ ", T.NEON), ("// ", f"bold {T.HOT}"), ("S A L L M · S E R V E R", f"bold {T.NEON}"),
+                             "   ", (f"v{st['version']}", T.TEXT), sep(), ("UP ", T.MUTED), (up, T.TEXT), sep(),
+                             (st["listen"], T.TEXT), sep(), ("CONFIG ", T.MUTED), (config, T.TEXT))
         line.no_wrap, line.overflow = True, "ellipsis"
         status.update(line)
 
@@ -338,20 +387,21 @@ class SallmTop(App):
         for g in st["gpus"]:
             names = [m["name"] for m in st["loaded"] if g["index"] in (m.get("gpus") or [])]
             line = Text.assemble(
-                (f"GPU{g['index']} {g['name']:<12}", "bold"), " ", bar(g["used"], g["total"]),
+                (f"GPU{g['index']} ", f"bold {T.NEON}"), (f"{g['name']:<12}", T.MUTED), " ", bar(g["used"], g["total"]),
                 f" {gib(g['used']):>5}/{gib(g['total'])} GB  {g['util'] if g['util'] is not None else '?':>3}%  "
                 f"{g['temp'] if g['temp'] is not None else '?'}°C  ",
             )
             if g["others"] > 2**28:
-                line.append(f"[other processes {gib(g['others'])} GB] ", style="yellow")
-            line.append(", ".join(names) or "—", style="cyan")
+                line.append_text(tag(f"other processes {gib(g['others'])} GB", T.WARN))
+                line.append(" ")
+            line.append(", ".join(names) or "—", style=T.ICE if names else T.MUTED)
             lines.append(line)
         ram = st.get("ram") or {}
         if ram:
             used = ram["total"] - ram["available"]
             engines = sum(m.get("ram") or 0 for m in st["loaded"])
             lines.append(Text.assemble(
-                ("RAM ", "bold"), " " * 13, bar(used, ram["total"]),
+                ("RAM ", f"bold {T.NEON}"), " " * 13, bar(used, ram["total"]),
                 f" {gib(used):>5}/{gib(ram['total'])} GB  models {gib(engines)} GB"))
         self.query_one("#gpus", Static).update(Text("\n").join(lines))
 
@@ -363,24 +413,28 @@ class SallmTop(App):
             queue = str(m.get("queue") or "") or "-"
             wait = "-" if m.get("oldest_wait") is None else f"{m['oldest_wait']:.1f}s"
             if m["state"] in ("loading", "unloading"):
-                table.add_row(m["name"], "", Text(m["state"] + "…", style="yellow"), queue, wait,
+                table.add_row(m["name"], "", Text(m["state"] + "…", style=T.WARN), queue, wait,
                               *[""] * 9, key=m["name"])
                 continue
             state = Text(m["state"] + (f" ({m['inflight']})" if m["inflight"] else ""),
-                         style="green" if m["state"] == "busy" else "")
+                         style=f"bold {T.OK}" if m["state"] == "busy" else T.MUTED)
             expires = "never" if m["expires_at"] is None else duration(max(0, m["expires_at"] - now))
             notes = Text()
             if m.get("pinned"):
-                notes.append("📌 ")
+                notes.append("◆ PIN ", style=f"bold {T.HOT}")
             if m.get("auto_placed"):
-                notes.append("moved to fit ", style="cyan")
+                notes.append("⇄ moved to fit ", style=T.INFO)
             if m.get("restored_tokens"):
-                notes.append(f"restored {m['restored_tokens']} tok ", style="green")
+                notes.append(f"↺ restored {m['restored_tokens']} tok ", style=T.OK)
+            sess = [x for x in m.get("sessions") or [] if x.get("session")]
+            parked = m.get("parked") or {}
+            if sess or parked:
+                notes.append(f"{len(sess)} conv in slots, {parked.get('slots', 0)} parked ", style=T.VIOLET)
             if m["pending_restart"]:
-                notes.append("⟳ settings changed", style="yellow")
+                notes.append("⟳ settings changed", style=T.WARN)
             table.add_row(
                 m["name"], prio(m.get("priority")), state,
-                Text(queue, style="bold yellow" if m.get("queue") else ""), wait,
+                Text(queue, style=f"bold {T.WARN}" if m.get("queue") else ""), wait,
                 ",".join(map(str, m["gpus"])) or "?", size(m["vram"]),
                 str(m["ctx_size"]), str(m["slots"]),
                 "-" if m.get("reuse_pct") is None else f"{m['reuse_pct']:.0f}%",
@@ -393,28 +447,35 @@ class SallmTop(App):
         self.loaded = st["loaded"]
         warm_lines = []
         for w in st.get("warm") or []:
-            line = Text.assemble(("warm ", "yellow"), (w["name"], "bold"), " · ")
+            line = Text.assemble(tag("WARM", T.EMBER), " ", (w["name"], f"bold {T.TEXT}"), sep())
             parked = w.get("parked")
             if parked:
                 line.append(f"{parked['slots']} slot(s) parked ({parked['tokens']} tok, {size(parked['bytes'])}"
-                            f"{', on disk' if parked['on_disk'] else ''}) · ")
+                            f"{', on disk' if parked['on_disk'] else ''})")
+                line.append_text(sep())
             else:
-                line.append("no parked cache · ", style="grey50")
+                line.append("no parked cache", style=T.MUTED)
+                line.append_text(sep())
             if w.get("residency") is not None:
-                line.append(f"weights {100 * w['residency']:.0f}% in page cache · ")
-            line.append(f"{duration(w['cooldown_left'])} left")
+                line.append(f"weights {100 * w['residency']:.0f}% in page cache")
+                line.append_text(sep())
+            line.append(f"{duration(w['cooldown_left'])} left", style=T.MUTED)
             warm_lines.append(line)
         if st.get("load_queue"):
-            warm_lines.append(Text(f"loads waiting: " + ", ".join(
-                f"{q['priority']} {q['wait']:.0f}s" for q in st["load_queue"]), style="bold yellow"))
+            warm_lines.append(Text.assemble(label("loads waiting"), "  ", (", ".join(
+                f"{q['priority']} {q['wait']:.0f}s" for q in st["load_queue"]), f"bold {T.WARN}")))
         self.query_one("#warm", Static).update(Text("\n").join(warm_lines))
         r = st["recent"]
         park = st.get("parking") or {}
-        self.query_one("#recent", Static).update(
-            f"last 5 min: {r['requests']} requests · {r['failed']} failed · "
-            f"{r['loads']} loads ({r['load_seconds']} s) · {r.get('evictions', 0)} evictions"
-            + (f" · {r['failed_loads']} failed loads" if r["failed_loads"] else "")
-            + (f" · parked {size(park['ram_bytes'])} of {size(park['budget'])}" if park.get("enabled") else ""))
+        parts = [f"{r['requests']} requests", Text(f"{r['failed']} failed", style=T.BAD if r["failed"] else T.MUTED),
+                 f"{r['loads']} loads ({r['load_seconds']} s)", f"{r.get('evictions', 0)} evictions"]
+        if r["failed_loads"]:
+            parts.append(Text(f"{r['failed_loads']} failed loads", style=T.BAD))
+        if park.get("enabled"):
+            parts.append(f"parked {size(park['ram_bytes'])} of {size(park['budget'])}")
+        recent = Text.assemble(label("last 5 min"), "  ")
+        recent.append_text(sep().join(Text(p, style=T.MUTED) if isinstance(p, str) else p for p in parts))
+        self.query_one("#recent", Static).update(recent)
 
     @work(exclusive=True, group="models")
     @_quiet_on_exit
@@ -430,17 +491,17 @@ class SallmTop(App):
             st, own = m.get("settings") or {}, m.get("overrides") or {}
 
             def cell(key, text):
-                return Text(text, style="bold yellow") if key in own else Text(text)
+                return Text(text, style=f"bold {T.WARN}") if key in own else Text(text)
 
             temp = m.get("temperature") or ("hot" if m.get("loaded") else "cold")
             temp_text = Text(temp, style=TEMP_STYLE.get(temp, ""))
             if temp == "warm" and m.get("residency") is not None:
-                temp_text.append(f" {100 * m['residency']:.0f}%", style="grey62")
+                temp_text.append(f" {100 * m['residency']:.0f}%", style=T.MUTED)
             table.add_row(
                 m["name"], m["kind"] + (" +vision" if m.get("vision") else "") + (" +draft" if m.get("draft") else ""),
                 size(m["size"]), temp_text,
-                Text("📌") if st.get("pin") else "",
-                Text(st.get("priority") or "-", style=("bold yellow" if "priority" in own else
+                Text("◆", style=f"bold {T.HOT}") if st.get("pin") else "",
+                Text(st.get("priority") or "-", style=(f"bold {T.WARN}" if "priority" in own else
                                                        PRIO_STYLE.get(st.get("priority") or "", ""))),
                 cell("device", st.get("device") or "-"), cell("ctx_size", str(st.get("ctx_size"))),
                 cell("parallel", str(st.get("parallel"))), cell("keep_alive", duration(st.get("keep_alive"))),
@@ -473,11 +534,14 @@ class SallmTop(App):
             if e.get("cached_tokens", -1) >= 0 and e.get("prompt_tokens"):
                 pct = 100 * e["cached_tokens"] / e["prompt_tokens"]
                 reused = Text(f"{e['cached_tokens']} ({pct:.0f}%)",
-                              style="green" if pct >= 80 else "yellow" if pct >= 40 else "red")
+                              style=T.OK if pct >= 80 else T.WARN if pct >= 40 else T.BAD)
             tok_s = f"{1000 * e['gen_tokens'] / e['gen_ms']:.0f}" if e.get("gen_tokens") and e.get("gen_ms") else "-"
-            result = Text("ok", style="green") if e["ok"] else Text((e.get("error") or "failed")[:60], style="red")
+            result = Text("✓ ok", style=T.OK) if e["ok"] else Text("✗ " + (e.get("error") or "failed")[:60], style=T.BAD)
+            slot = Text("-" if e.get("slot", -1) < 0 else str(e["slot"]))
+            if e.get("restored"):
+                slot.append(" ⇡", style=T.OK)  # its parked cache came back
             table.add_row(
-                clock(e["at"]), e.get("client") or "-", e["model"], prio(e.get("priority")),
+                clock(e["at"]), e.get("client") or "-", e["model"], prio(e.get("priority")), slot,
                 str(e.get("prompt_tokens") or "-"), reused,
                 f"{e['wait_s']:.1f}s" if e.get("wait_s") else "-", f"{e['seconds']:.1f}s", tok_s, result,
             )
@@ -504,13 +568,16 @@ class SallmTop(App):
             ("page_cache_gb", f"{k['page_cache_gb']:g}", "weights of recently unloaded models kept in page cache"),
             ("ram_reserve_gb", f"{k['ram_reserve_gb']:g}", "RAM left free before warming weights"),
             ("move_to_fit", "on" if k["move_to_fit"] else "off", "use another GPU when that avoids an eviction"),
+            ("affinity", "on" if k.get("affinity") else "off",
+             "each conversation keeps its slot; displaced ones are parked (restart chat models to apply)"),
+            ("park_min_tokens", str(k.get("park_min_tokens", "-")), "smaller caches are recomputed, not parked"),
             ("load_wait", duration(k["load_wait"]), "a load waits this long for busy models to finish"),
         ]
         knobs = self.query_one("#knobs", DataTable)
         row = knobs.cursor_row
         knobs.clear()
         for key, value, meaning in rows:
-            knobs.add_row(key, Text(str(value), style="bold"), Text(meaning, style="grey62"), key=key)
+            knobs.add_row(key, Text(str(value), style=f"bold {T.TEXT}"), Text(meaning, style=T.MUTED), key=key)
         self.knob_rows = [r[0] for r in rows]
         if knobs.row_count:
             knobs.move_cursor(row=min(row, knobs.row_count - 1))
@@ -524,9 +591,11 @@ class SallmTop(App):
             rules.move_cursor(row=min(row, rules.row_count - 1))
         mp = data.get("model_priorities") or {}
         self.query_one("#pins", Static).update(Text.assemble(
-            ("Pinned: ", "bold"), ", ".join(data["pins"]) or "none (P on a model pins it)", "\n",
-            ("Model classes: ", "bold"), ", ".join(f"{n} → {p}" for n, p in mp.items()) or "none (e on a model sets it)",
-            "\n", ("Header X-Sallm-Priority wins over all rules; speech outranks everything.", "grey62"),
+            label("pinned"), "  ", (", ".join(data["pins"]), f"bold {T.HOT}") if data["pins"]
+            else ("none (P on a model pins it)", T.MUTED), "\n",
+            label("model classes"), "  ", Text(", ".join(f"{n} → {p}" for n, p in mp.items()))
+            if mp else ("none (e on a model sets it)", T.MUTED),
+            "\n", ("Header X-Sallm-Priority wins over all rules; speech outranks everything.", T.MUTED),
         ))
 
     @work(exclusive=True, group="log")
@@ -748,7 +817,8 @@ class SallmTop(App):
                     if "error" in event:
                         self.notify(event["error"], title=f"pull {name} failed", severity="error", timeout=10)
                         return
-                    label.update(f"pull {name}: {event['status']}")
+                    label.update(Text.assemble(("// PULL ", f"bold {T.HOT}"), (name, f"bold {T.NEON}"), "  ",
+                                               (event["status"], T.MUTED)))
                     if event.get("total"):
                         progress.update(total=event["total"], progress=event.get("completed", 0))
             self.notify(f"pulled {name}")

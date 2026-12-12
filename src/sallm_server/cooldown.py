@@ -1,15 +1,16 @@
-"""Cool-down: keep an unloaded model cheap to bring back (PLAN.md §5).
+"""Cool-down and parked prompt caches (PLAN.md §5).
 
-1. Parked prompt caches. Before a chat model's engine stops, each slot that
-   holds a cache is saved (llama-server ``/slots/{id}?action=save``) into a
-   folder on tmpfs named by model and settings fingerprint. When the model
-   loads again with the same settings, the slots are restored before the
-   first request, so a conversation continues where it was instead of
-   reprocessing its whole prompt. Measured 2026-12-12 (gemma4:e2b, CPU,
-   3k-token prompt): after a restart 3,037 of 3,056 tokens reused, against 0
-   without; save 7 ms, restore 5 ms, 30 MB.
-   Kept for the cool-down; beyond the RAM budget the oldest move to disk.
-   The folders outlive the server process, so a restart keeps them too.
+1. Parked prompt caches, one file per conversation. A chat slot's cache is
+   saved (llama-server ``/slots/{id}?action=save``) into a folder on tmpfs
+   named by model and settings fingerprint:
+   - when its slot is given to another conversation (session affinity, M3),
+     and restored into a slot when its conversation comes back;
+   - when the model is unloaded: every slot that holds a cache, restored into
+     the same slot when the model loads again with the same settings.
+   Measured 2026-12-12 (gemma4:e2b, CPU, 3k-token prompt): after a restart
+   3,037 of 3,056 tokens reused, against 0 without; save 7 ms, restore 5 ms,
+   30 MB. Kept for the cool-down; beyond the RAM budget the oldest move to
+   disk. The folders outlive the server process, so a restart keeps them too.
 
 2. Weights in page cache. Unloading leaves the weights file in the Linux
    page cache by accident; nothing protects it. ``resident_fraction`` says how
@@ -29,6 +30,8 @@ import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from .sessions import file_name
+
 log = logging.getLogger(__name__)
 
 META = "parked.json"
@@ -40,18 +43,22 @@ def _safe(name: str) -> str:
 
 @dataclass
 class ParkedSlot:
-    slot: int
+    file: str  # in the model's folder
     tokens: int
     bytes: int
+    saved_at: float
+    session: str = ""  # "" when the conversation is not known
+    slot: int | None = None  # the slot it held at unload: restored there at load
+    on_disk: bool = False
 
 
 @dataclass
 class Parked:
+    """Parked caches of one model, all from engines with one fingerprint."""
+
     model: str
     fingerprint: str
-    saved_at: float
     slots: list[ParkedSlot] = field(default_factory=list)
-    on_disk: bool = False
 
     @property
     def bytes(self) -> int:
@@ -61,9 +68,17 @@ class Parked:
     def tokens(self) -> int:
         return sum(s.tokens for s in self.slots)
 
+    @property
+    def saved_at(self) -> float:
+        return max((s.saved_at for s in self.slots), default=0.0)
+
+    @property
+    def on_disk(self) -> bool:
+        return bool(self.slots) and all(s.on_disk for s in self.slots)
+
 
 class Parking:
-    """Parked prompt caches, one entry per model (its last unload)."""
+    """Parked prompt caches by model and conversation."""
 
     def __init__(self, ram_dir: Path, disk_dir: Path):
         self.ram_dir = ram_dir
@@ -77,124 +92,254 @@ class Parking:
         path.mkdir(parents=True, exist_ok=True, mode=0o700)
         return path
 
+    def _ram(self, model: str, fingerprint: str) -> Path:
+        return self.ram_dir / _safe(model) / fingerprint
+
     def _disk(self, model: str, fingerprint: str) -> Path:
         return self.disk_dir / _safe(model) / fingerprint
 
+    def _where(self, entry: Parked, ps: ParkedSlot) -> Path:
+        root = self._disk if ps.on_disk else self._ram
+        return root(entry.model, entry.fingerprint) / ps.file
+
+    # ── metadata on disk ─────────────────────────────────────────────────
     def _scan(self) -> None:
-        """Pick up caches parked before a restart."""
-        for root, on_disk in ((self.disk_dir, True), (self.ram_dir, False)):
+        """Pick up caches parked before a restart (also M2's one-entry format)."""
+        found: dict[str, Parked] = {}
+        for root in (self.disk_dir, self.ram_dir):
             for meta in root.glob(f"*/*/{META}"):
                 try:
                     raw = json.loads(meta.read_text())
-                    entry = Parked(raw["model"], raw["fingerprint"], float(raw["saved_at"]),
-                                   [ParkedSlot(**s) for s in raw["slots"]], on_disk)
+                    entry = Parked(raw["model"], raw["fingerprint"])
+                    for s in raw["slots"]:
+                        if "file" in s:
+                            entry.slots.append(ParkedSlot(**s))
+                        else:  # M2: {slot, tokens, bytes}, saved at unload
+                            entry.slots.append(ParkedSlot(f"slot{s['slot']}.bin", int(s["tokens"]), int(s["bytes"]),
+                                                          float(raw["saved_at"]), slot=int(s["slot"])))
                 except (OSError, ValueError, KeyError, TypeError):
                     shutil.rmtree(meta.parent, ignore_errors=True)
                     continue
-                old = self.entries.get(entry.model)
+                old = found.get(entry.model)
+                if old is not None and old.fingerprint == entry.fingerprint:
+                    continue  # the same entry, met in the other root
                 if old is None or old.saved_at < entry.saved_at:
-                    self.entries[entry.model] = entry
+                    found[entry.model] = entry
+        for entry in found.values():
+            kept = []
+            for ps in entry.slots:  # where the file really is (tmpfs empties on reboot)
+                if (self._ram(entry.model, entry.fingerprint) / ps.file).exists():
+                    ps.on_disk = False
+                elif (self._disk(entry.model, entry.fingerprint) / ps.file).exists():
+                    ps.on_disk = True
+                else:
+                    continue
+                kept.append(ps)
+            entry.slots = kept
+            if kept:
+                self.entries[entry.model] = entry
+
+    def _write_meta(self, entry: Parked) -> None:
+        data = json.dumps({"model": entry.model, "fingerprint": entry.fingerprint,
+                           "slots": [asdict(s) for s in entry.slots]})
+        for folder, needed in ((self._ram(entry.model, entry.fingerprint), True),
+                               (self._disk(entry.model, entry.fingerprint), any(s.on_disk for s in entry.slots))):
+            meta = folder / META
+            try:
+                if not entry.slots:
+                    meta.unlink(missing_ok=True)
+                elif needed or meta.exists():
+                    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    meta.write_text(data)
+            except OSError as exc:
+                log.warning("writing %s failed: %s", meta, exc)
+
+    # ── entries ──────────────────────────────────────────────────────────
+    def _entry(self, model: str, fingerprint: str) -> Parked:
+        """This model's entry for these settings; caches from others go."""
+        entry = self.entries.get(model)
+        if entry is not None and entry.fingerprint != fingerprint:
+            log.info("%s: parked caches are from other settings; discarded", model)
+            self.discard(model)
+            entry = None
+        if entry is None:
+            entry = self.entries[model] = Parked(model, fingerprint)
+        return entry
+
+    def get(self, model: str, session: str) -> ParkedSlot | None:
+        entry = self.entries.get(model)
+        if entry is None or not session:
+            return None
+        name = file_name(session)
+        return next((s for s in entry.slots if s.file == name), None)
+
+    def sessions(self, model: str) -> list[str]:
+        entry = self.entries.get(model)
+        return [s.session for s in entry.slots if s.session] if entry else []
+
+    def _drop(self, entry: Parked, ps: ParkedSlot, *, write: bool = True) -> None:
+        for root in (self._ram, self._disk):
+            (root(entry.model, entry.fingerprint) / ps.file).unlink(missing_ok=True)
+        if ps in entry.slots:
+            entry.slots.remove(ps)
+        if write:
+            self._write_meta(entry)
+        if not entry.slots and self.entries.get(entry.model) is entry:
+            del self.entries[entry.model]
 
     def discard(self, model: str) -> None:
         entry = self.entries.pop(model, None)
-        if entry is not None:
-            for path in (self.ram_dir / _safe(model) / entry.fingerprint, self._disk(model, entry.fingerprint)):
-                for f in path.glob("slot*.bin"):
-                    f.unlink(missing_ok=True)
-                (path / META).unlink(missing_ok=True)
+        if entry is None:
+            return
+        for ps in list(entry.slots):
+            self._drop(entry, ps, write=False)
+        for root in (self._ram, self._disk):
+            (root(model, entry.fingerprint) / META).unlink(missing_ok=True)
 
-    async def park(self, model: str, fingerprint: str, engine) -> Parked | None:
-        """Save every slot of ``engine`` that holds a cache. Replaces what was
-        parked for this model before."""
+    # ── park and restore ─────────────────────────────────────────────────
+    async def park_slot(self, model: str, fingerprint: str, engine, slot: int, session: str = "", *,
+                        at_unload: bool = False) -> ParkedSlot | None:
+        """Save one slot's cache as ``session``'s (replacing what it had parked)."""
+        entry = self._entry(model, fingerprint)
+        name = file_name(session) if session else f"slot{slot}.bin"
+        old = next((s for s in entry.slots if s.file == name), None)
+        if old is not None:
+            self._drop(entry, old, write=False)
+            self.entries[model] = entry
+        self.slot_dir(model, fingerprint)
+        try:
+            r = await engine.save_slot(slot, name)
+        except Exception as exc:
+            log.warning("parking %s slot %d failed: %s", model, slot, exc)
+            r = {}
+        if not r.get("n_saved"):
+            (self._ram(model, fingerprint) / name).unlink(missing_ok=True)
+            self._write_meta(entry)
+            if not entry.slots:
+                self.entries.pop(model, None)
+            return None
+        ps = ParkedSlot(name, int(r["n_saved"]), int(r.get("n_written") or 0), time.time(), session,
+                        slot if at_unload else None)
+        entry.slots.append(ps)
+        self.entries[model] = entry
+        self._write_meta(entry)
+        return ps
+
+    async def park(self, model: str, fingerprint: str, engine, owners: dict[int, str] | None = None,
+                   min_tokens: int = 1) -> Parked | None:
+        """At unload: save every idle slot that holds a cache (as its owner's)."""
         try:
             slots = await engine.slots()
         except Exception as exc:  # engine gone or no /slots: nothing to save
             log.warning("parking %s: cannot list slots: %s", model, exc)
             return None
-        self.discard(model)
-        entry = Parked(model, fingerprint, time.time())
+        owners = owners or {}
+        count = 0
         for s in slots:
-            if s.get("is_processing") or not s.get("n_prompt_tokens"):
+            tokens = int(s.get("n_prompt_tokens") or 0)
+            if s.get("is_processing") or not tokens or tokens < min_tokens:
                 continue
-            try:
-                r = await engine.save_slot(int(s["id"]), f"slot{s['id']}.bin")
-            except Exception as exc:
-                log.warning("parking %s slot %s failed: %s", model, s["id"], exc)
-                continue
-            if r.get("n_saved"):
-                entry.slots.append(ParkedSlot(int(s["id"]), int(r["n_saved"]), int(r.get("n_written") or 0)))
-        if not entry.slots:
+            if await self.park_slot(model, fingerprint, engine, int(s["id"]), owners.get(int(s["id"]), ""),
+                                    at_unload=True):
+                count += 1
+        entry = self.entries.get(model)
+        if not count or entry is None:
             return None
-        folder = self.slot_dir(model, fingerprint)
-        (folder / META).write_text(json.dumps(asdict(entry)))
-        self.entries[model] = entry
-        log.info("parked %s: %d slot(s), %d tokens, %.0f MB", model, len(entry.slots), entry.tokens,
-                 entry.bytes / 1e6)
+        log.info("parked %s: %d slot(s) at unload; %d cache(s), %d tokens, %.0f MB in all", model, count,
+                 len(entry.slots), entry.tokens, entry.bytes / 1e6)
         return entry
 
-    async def restore(self, model: str, fingerprint: str, engine) -> int:
-        """Restore parked slots into a freshly loaded engine; tokens restored.
+    async def _restore_one(self, entry: Parked, ps: ParkedSlot, engine, slot: int) -> int:
+        target = self.slot_dir(entry.model, entry.fingerprint)
+        try:
+            if ps.on_disk:
+                shutil.copyfile(self._disk(entry.model, entry.fingerprint) / ps.file, target / ps.file)
+            r = await engine.restore_slot(slot, ps.file)
+            restored = int(r.get("n_restored") or 0)
+        except Exception as exc:
+            log.warning("restoring %s into slot %d failed: %s", entry.model, slot, exc)
+            restored = 0
+        self._drop(entry, ps)  # live in the engine now (or useless); the file would only go stale
+        return restored
 
-        A cache from other settings (context, KV type, build) is discarded."""
+    async def restore_session(self, model: str, fingerprint: str, engine, session: str, slot: int) -> int:
+        """Restore ``session``'s parked cache into ``slot``; tokens restored."""
         entry = self.entries.get(model)
         if entry is None:
             return 0
         if entry.fingerprint != fingerprint:
+            self._entry(model, fingerprint)  # discards
+            return 0
+        ps = self.get(model, session)
+        if ps is None:
+            return 0
+        return await self._restore_one(entry, ps, engine, slot)
+
+    async def restore(self, model: str, fingerprint: str, engine, parallel: int | None = None
+                      ) -> tuple[int, dict[int, str]]:
+        """Into a freshly loaded engine: the slots parked at unload, each into
+        the slot it held. Returns (tokens restored, {slot: session}). Caches
+        from other settings (context, KV type, build) are discarded; caches
+        parked for a conversation while the model was loaded wait for it."""
+        entry = self.entries.get(model)
+        if entry is None:
+            return 0, {}
+        if entry.fingerprint != fingerprint:
             log.info("%s: parked cache is from other settings; discarded", model)
             self.discard(model)
-            return 0
-        target = self.slot_dir(model, fingerprint)
-        if entry.on_disk:
-            src = self._disk(model, fingerprint)
-            for s in entry.slots:
-                shutil.copyfile(src / f"slot{s.slot}.bin", target / f"slot{s.slot}.bin")
-        restored = 0
-        for s in entry.slots:
-            try:
-                r = await engine.restore_slot(s.slot, f"slot{s.slot}.bin")
-                restored += int(r.get("n_restored") or 0)
-            except Exception as exc:
-                log.warning("restoring %s slot %d failed: %s", model, s.slot, exc)
-        self.discard(model)  # live in the engine now; the files would only go stale
-        log.info("restored %s: %d tokens from parked cache", model, restored)
-        return restored
+            return 0, {}
+        restored, owners = 0, {}
+        for ps in [s for s in entry.slots if s.slot is not None]:
+            if parallel is not None and ps.slot >= parallel:
+                continue
+            n = await self._restore_one(entry, ps, engine, ps.slot)
+            if n:
+                restored += n
+                owners[ps.slot] = ps.session
+        if restored:
+            log.info("restored %s: %d tokens from parked cache", model, restored)
+        return restored, owners
 
     def sweep(self, cooldown: float, ram_budget: int, now: float | None = None) -> None:
         """Delete caches past the cool-down; move the oldest to disk while
         tmpfs holds more than ``ram_budget``."""
         now = now or time.time()
         for model, entry in list(self.entries.items()):
-            if now - entry.saved_at > cooldown:
-                log.info("parked cache of %s expired", model)
-                self.discard(model)
-        in_ram = sorted((e for e in self.entries.values() if not e.on_disk), key=lambda e: e.saved_at)
-        total = sum(e.bytes for e in in_ram)
-        for entry in in_ram:
+            expired = [ps for ps in entry.slots if now - ps.saved_at > cooldown]
+            for ps in expired:
+                self._drop(entry, ps, write=False)
+            if expired:
+                log.info("%d parked cache(s) of %s expired", len(expired), model)
+                self._write_meta(entry)
+        in_ram = sorted(((e, ps) for e in self.entries.values() for ps in e.slots if not ps.on_disk),
+                        key=lambda pair: pair[1].saved_at)
+        total = sum(ps.bytes for _, ps in in_ram)
+        for entry, ps in in_ram:
             if total <= ram_budget:
                 break
-            src = self.ram_dir / _safe(entry.model) / entry.fingerprint
+            src = self._ram(entry.model, entry.fingerprint) / ps.file
             dst = self._disk(entry.model, entry.fingerprint)
             try:
                 dst.mkdir(parents=True, exist_ok=True, mode=0o700)
-                for f in [*src.glob("slot*.bin"), src / META]:
-                    if f.exists():
-                        shutil.move(str(f), dst / f.name)
+                shutil.move(str(src), dst / ps.file)
             except OSError as exc:
                 log.warning("moving parked cache of %s to disk failed: %s", entry.model, exc)
-                self.discard(entry.model)
+                self._drop(entry, ps)
             else:
-                entry.on_disk = True
-            total -= entry.bytes
+                ps.on_disk = True
+                self._write_meta(entry)
+            total -= ps.bytes
 
     def ram_bytes(self) -> int:
-        return sum(e.bytes for e in self.entries.values() if not e.on_disk)
+        return sum(ps.bytes for e in self.entries.values() for ps in e.slots if not ps.on_disk)
 
     def summary(self, model: str) -> dict | None:
         entry = self.entries.get(model)
-        if entry is None:
+        if entry is None or not entry.slots:
             return None
         return {"slots": len(entry.slots), "tokens": entry.tokens, "bytes": entry.bytes,
-                "saved_at": entry.saved_at, "on_disk": entry.on_disk}
+                "saved_at": entry.saved_at, "on_disk": entry.on_disk,
+                "sessions": sum(1 for s in entry.slots if s.session)}
 
 
 # ── page cache ───────────────────────────────────────────────────────────────

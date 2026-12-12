@@ -111,6 +111,13 @@ class SchedulerSettings:
     cooldown: float = 30 * 60
     # Save chat slots before unloading and restore them on reload.
     parking: bool = True
+    # Session affinity (M3): each conversation keeps its own slot (id_slot);
+    # a slot taken by another conversation is parked first, and restored when
+    # its conversation returns. The engine's own RAM prompt cache is turned
+    # off (--cache-ram 0): it clears idle slots, so they could not be parked.
+    affinity: bool = True
+    # Smaller caches are cheaper to recompute than to park.
+    park_min_tokens: int = 512
     park_dir: Path = field(default_factory=lambda: _default_park_dir())
     park_ram_bytes: int = 16 * 10**9  # beyond this, the oldest parked caches move to disk
     page_cache_bytes: int = 48 * 10**9  # weights of recently unloaded models kept in RAM
@@ -127,7 +134,7 @@ class SchedulerSettings:
 SCHEDULER_KEYS = {
     "min_residency": "duration", "cooldown": "duration", "parking": "bool", "park_ram_gb": "gb",
     "page_cache_gb": "gb", "ram_reserve_gb": "gb", "move_to_fit": "bool", "load_wait": "duration",
-    "default_priority": "priority",
+    "affinity": "bool", "park_min_tokens": "int", "default_priority": "priority",
 }
 
 
@@ -254,9 +261,11 @@ def _scheduler_settings(raw: dict | None) -> SchedulerSettings:
     for key in ("min_residency", "cooldown", "load_wait"):
         if raw.get(key) is not None:
             setattr(s, key, parse_keep_alive(raw[key], getattr(s, key)))
-    for key in ("parking", "move_to_fit"):
+    for key in ("parking", "move_to_fit", "affinity"):
         if raw.get(key) is not None:
             setattr(s, key, parse_bool(raw[key]))
+    if raw.get("park_min_tokens") is not None:
+        s.park_min_tokens = int(raw["park_min_tokens"])
     for key in ("park_ram", "page_cache", "ram_reserve"):
         if raw.get(f"{key}_gb") is not None:
             setattr(s, f"{key}_bytes", int(float(raw[f"{key}_gb"]) * 10**9))

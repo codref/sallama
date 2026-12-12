@@ -481,8 +481,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--model", help="glob on the model name (set: the model)")
     p = sub.add_parser("scheduler", help="show or change scheduler settings",
                        description="Keys: min_residency, cooldown, load_wait (durations, e.g. 2m), parking, "
-                                   "move_to_fit (on/off), park_ram_gb, page_cache_gb, ram_reserve_gb, "
-                                   "default_priority. Value 'default' resets one.")
+                                   "move_to_fit, affinity (on/off), park_ram_gb, page_cache_gb, ram_reserve_gb, "
+                                   "park_min_tokens, default_priority. Value 'default' resets one.")
     p.add_argument("key", nargs="?")
     p.add_argument("value", nargs="?")
     p = sub.add_parser("config", help="show the config, or reload it after a hand edit")

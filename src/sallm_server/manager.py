@@ -13,6 +13,10 @@
 - Pinned models load at start and are never evicted or unloaded when idle.
 - Unloading a chat model parks its prompt caches first; loading it again
   restores them (cooldown.py), so its conversations keep their cache.
+- Session affinity (M3): each conversation (``sessions.py``) keeps a slot of
+  its own. A slot given to another conversation is parked first, and the
+  conversation's cache is restored when it comes back; idle slots are parked
+  and erased when the shared KV pool would not hold the next request.
 - keep_alive per model or request, as Ollama does.
 """
 
@@ -27,7 +31,7 @@ import os
 import time
 from collections import defaultdict
 from collections.abc import AsyncIterator, Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from . import gguf
@@ -39,6 +43,7 @@ from .scheduler import (
     PriorityGate, Resident, choose_victims, classify, current_request, devices_of, estimate_vram,
     eviction_score, rank,
 )
+from .sessions import Session
 from .stats import Stats
 from .store import Model, Store
 
@@ -74,6 +79,17 @@ class Activity:
 
 
 @dataclass
+class SlotState:
+    """What sallm-server knows of one llama-server slot."""
+
+    owner: str = ""  # session key of the conversation whose cache it holds
+    prefix: str = ""  # its system-prompt hash
+    busy: bool = False
+    used_at: float = 0.0
+    tokens: int = 0  # cached tokens; -1 unknown (ask the engine)
+
+
+@dataclass
 class Loaded:
     model: Model
     spec: ModelSpec
@@ -84,6 +100,9 @@ class Loaded:
     waiting: int = 0  # loaded for, or queued at, a slot
     auto_placed: bool = False  # moved off its default GPU to avoid an eviction
     restored_tokens: int = 0  # from the parked cache at load
+    slots: list[SlotState] = field(default_factory=list)  # with session affinity only
+    parks: int = 0  # slots parked to make room for another conversation
+    restores: int = 0  # conversations whose parked cache came back
 
     @property
     def expires_at(self) -> float | None:
@@ -93,10 +112,18 @@ class Loaded:
 
 
 class Lease:
-    """What ``use`` yields: the loaded model, plus the request's class and wait."""
+    """What ``use`` yields: the loaded model, plus the request's class, wait
+    and slot. The caller sets ``tokens`` (prompt + reply) when it knows them."""
 
     def __init__(self, loaded: Loaded, priority: str, wait_s: float):
         self.loaded, self.priority, self.wait_s = loaded, priority, wait_s
+        self.slot: int | None = None
+        self.restored = 0  # tokens of this conversation restored from its parked cache
+        self.tokens = -1
+
+    def body(self, body: dict) -> dict:
+        """The request body for the engine: pinned to the slot, if any."""
+        return body if self.slot is None else {**body, "id_slot": self.slot}
 
     def __getattr__(self, name):
         return getattr(self.loaded, name)
@@ -185,6 +212,7 @@ class ModelManager:
         if kind != "embedding" and self.settings.scheduler.parking:
             spec.slot_dir = self.parking.ram_dir / spec.name.replace("/", "_").replace(":", "_") / \
                 spec.fingerprint(self._engine_id())
+        spec.own_slots = kind != "embedding" and self.settings.scheduler.affinity
         return spec
 
     def weight_files(self, model: Model) -> list[Path]:
@@ -368,14 +396,21 @@ class ModelManager:
         finally:
             self.loading.discard(key)
         self.stats.load(key, engine.load_seconds)
-        restored = 0
+        restored, owners = 0, {}
         if spec.slot_dir is not None:
             try:
-                restored = await self.parking.restore(key, spec.fingerprint(self._engine_id()), engine)
+                restored, owners = await self.parking.restore(
+                    key, spec.fingerprint(self._engine_id()), engine, spec.parallel)
             except Exception as exc:
                 log.warning("restoring parked cache of %s failed: %s", key, exc)
+        slots = []
+        if spec.own_slots:
+            slots = [SlotState() for _ in range(spec.parallel)]
+            for i in owners:
+                if i < len(slots):
+                    slots[i].owner, slots[i].tokens = owners[i], -1
         loaded = Loaded(model, spec, engine, self.default_keep_alive(model), time.time(),
-                        auto_placed=auto, restored_tokens=restored)
+                        auto_placed=auto, restored_tokens=restored, slots=slots)
         self._loaded[key] = loaded
         self.gate(key).set_capacity(spec.parallel)
         self.unloaded_at.pop(key, None)
@@ -469,11 +504,13 @@ class ModelManager:
         return None
 
     @contextlib.asynccontextmanager
-    async def use(self, raw_name: str, keep_alive=None, priority: str | None = None) -> AsyncIterator[Lease]:
+    async def use(self, raw_name: str, keep_alive=None, priority: str | None = None,
+                  session: Session | None = None) -> AsyncIterator[Lease]:
         """Yield a loaded model once a slot is free; load it first if needed.
 
         ``keep_alive`` from the request wins; otherwise the model's setting.
-        ``priority`` orders the wait for a load and for a slot.
+        ``priority`` orders the wait for a load and for a slot. With a
+        ``session`` (chat models), the lease names the slot to send it to.
         """
         model = self.store.get(raw_name)
         key = model.name.display
@@ -509,14 +546,122 @@ class ModelManager:
         wait_s = time.time() - since
         if info is not None:
             info.wait_s = wait_s
+        lease = Lease(loaded, priority, wait_s)
         try:
-            yield Lease(loaded, priority, wait_s)
+            if session is not None and loaded.slots:
+                lease.slot, lease.restored = await self._claim_slot(key, loaded, session)
+                if info is not None:
+                    info.session, info.slot, info.restored = session.key, lease.slot, lease.restored
+            yield lease
         finally:
+            if lease.slot is not None:
+                state = loaded.slots[lease.slot]
+                state.busy, state.used_at = False, time.time()
+                state.tokens = lease.tokens if lease.tokens >= 0 else -1
             loaded.inflight -= 1
             loaded.last_used = time.time()
             gate.release()
             if loaded.keep_alive == 0 and loaded.inflight == 0:
                 await self.unload(key, "keep_alive 0")
+
+    # ── slots (session affinity) ─────────────────────────────────────────
+    @staticmethod
+    def _pick_slot(slots: list[SlotState], session: Session, parked: bool) -> int:
+        """The idle slot for this conversation: its own; else one that holds
+        nothing; else (new conversations) one with the same system prompt,
+        whose prefix it can reuse; else the one used longest ago."""
+        idle = [i for i, s in enumerate(slots) if not s.busy]
+        own = [i for i in idle if slots[i].owner == session.key]
+        if own:
+            return max(own, key=lambda i: slots[i].used_at)
+        if not parked:
+            # A cache restored at load whose conversation is not known yet
+            # (parked by an older version): likely this one.
+            unknown = [i for i in idle if not slots[i].owner and slots[i].tokens != 0]
+            if unknown:
+                return unknown[0]
+        empty = [i for i in idle if slots[i].tokens == 0]
+        if empty:
+            return empty[0]
+        if not parked and session.prefix:
+            same = [i for i in idle if slots[i].prefix == session.prefix]
+            if same:
+                return min(same, key=lambda i: slots[i].used_at)
+        return min(idle, key=lambda i: slots[i].used_at)
+
+    async def _slot_tokens(self, loaded: Loaded) -> None:
+        """Ask the engine what each slot holds."""
+        try:
+            for s in await loaded.engine.slots():
+                i = int(s["id"])
+                if i < len(loaded.slots):
+                    decoded = sum(int(t.get("n_decoded") or 0) for t in s.get("next_token") or [])
+                    loaded.slots[i].tokens = int(s.get("n_prompt_tokens") or 0) + decoded
+        except Exception as exc:
+            log.warning("%s: cannot read slots: %s", loaded.spec.name, exc)
+
+    async def _park_out(self, key: str, loaded: Loaded, i: int) -> None:
+        """Save slot ``i``'s cache under its conversation (if worth it)."""
+        state = loaded.slots[i]
+        sch = self.settings.scheduler
+        if (loaded.spec.slot_dir is None or not state.owner or state.tokens == 0
+                or 0 < state.tokens < sch.park_min_tokens):
+            return
+        ps = await self.parking.park_slot(key, loaded.spec.fingerprint(self._engine_id()), loaded.engine, i,
+                                          state.owner)
+        if ps is not None:
+            loaded.parks += 1
+            log.info("%s: parked slot %d (%d tokens) for another conversation", key, i, ps.tokens)
+
+    async def _claim_slot(self, key: str, loaded: Loaded, session: Session) -> tuple[int, int]:
+        """Pick, prepare and hold a slot for ``session``: (slot, tokens restored)."""
+        fp = loaded.spec.fingerprint(self._engine_id())
+        parked = self.parking.get(key, session.key) if loaded.spec.slot_dir is not None else None
+        slots = loaded.slots
+        i = self._pick_slot(slots, session, parked is not None)
+        state = slots[i]
+        state.busy = True
+        try:
+            switching = state.owner != session.key
+            if switching and state.tokens < 0:
+                await self._slot_tokens(loaded)
+            if switching and state.tokens:
+                await self._park_out(key, loaded, i)
+            # The shared KV pool must hold this request beside the others.
+            need = max(session.need_tokens, (parked.tokens + session.reserve) if parked else 0)
+            others = [j for j in range(len(slots)) if j != i]
+            if any(slots[j].tokens < 0 for j in others) or \
+                    sum(slots[j].tokens for j in others) + need > loaded.spec.ctx_size:
+                await self._slot_tokens(loaded)
+            spare = loaded.spec.ctx_size - need - sum(max(0, slots[j].tokens) for j in others)
+            for j in sorted((j for j in others if not slots[j].busy and slots[j].tokens),
+                            key=lambda j: slots[j].used_at):
+                if spare >= 0:
+                    break
+                await self._park_out(key, loaded, j)
+                try:
+                    await loaded.engine.erase_slot(j)
+                except Exception as exc:
+                    log.warning("%s: erasing slot %d failed: %s", key, j, exc)
+                    continue
+                spare += slots[j].tokens
+                slots[j].owner, slots[j].prefix, slots[j].tokens = "", "", 0
+            restored = 0
+            if parked is not None and switching:
+                restored = await self.parking.restore_session(key, fp, loaded.engine, session.key, i)
+                if restored:
+                    loaded.restores += 1
+                    state.tokens = restored
+                    log.info("%s: restored %d tokens of a parked conversation into slot %d", key, restored, i)
+            state.owner, state.prefix = session.key, session.prefix
+            return i, restored
+        except BaseException:
+            state.busy = False
+            raise
+
+    def slot_info(self, loaded: Loaded) -> list[dict]:
+        return [{"id": i, "session": s.owner, "busy": s.busy, "tokens": s.tokens, "used_at": s.used_at}
+                for i, s in enumerate(loaded.slots)]
 
     async def load(self, raw_name: str, priority: str = "interactive") -> Loaded:
         """Load without a request (admin, pins): stays for the model's keep_alive."""
@@ -564,9 +709,11 @@ class ModelManager:
             try:
                 log.info("unloading %s (%s)", key, reason)
                 if loaded.spec.slot_dir is not None and loaded.engine.alive:
+                    owners = {i: s.owner for i, s in enumerate(loaded.slots) if s.owner}
                     try:
                         await asyncio.wait_for(
-                            self.parking.park(key, loaded.spec.fingerprint(self._engine_id()), loaded.engine), 60)
+                            self.parking.park(key, loaded.spec.fingerprint(self._engine_id()), loaded.engine,
+                                              owners, self.settings.scheduler.park_min_tokens), 60)
                     except Exception as exc:
                         log.warning("parking %s failed: %s", key, exc)
                 await loaded.engine.stop()

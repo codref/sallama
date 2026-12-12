@@ -84,6 +84,11 @@ class ModelSpec:
     # Where llama-server may save and restore slots (parked prompt caches).
     # Derived from the other fields, so not part of equality.
     slot_dir: Path | None = field(default=None, compare=False)
+    # sallm-server picks the slot of each request and parks idle slots
+    # itself (session affinity), so the engine's own RAM prompt cache is off:
+    # it would clear idle slots on every new task (with --kv-unified), and a
+    # cleared slot cannot be parked or kept for its conversation.
+    own_slots: bool = False
 
     def fingerprint(self, engine: str = "") -> str:
         """Identifies the KV layout: a parked cache restores only into an
@@ -175,6 +180,8 @@ def build_argv(spec: ModelSpec, binary: str, port: int) -> list[str]:
         argv += ["--mmproj", str(spec.projector)]
     if spec.slot_dir:
         argv += ["--slot-save-path", str(spec.slot_dir)]
+    if spec.own_slots:
+        argv += ["--cache-ram", "0"]
     if spec.draft:
         # Ollama's draft layers (e.g. gemma4-assistant) attach to the main
         # model's context like built-in MTP heads; as a plain draft model
@@ -281,6 +288,10 @@ class LlamaServer:
 
     async def restore_slot(self, slot: int, filename: str) -> dict:
         return await self.request(f"/slots/{slot}?action=restore", {"filename": filename})
+
+    async def erase_slot(self, slot: int) -> dict:
+        """Free a slot's share of the KV pool (n_erased tokens)."""
+        return await self.request(f"/slots/{slot}?action=erase", {})
 
     # ── requests ─────────────────────────────────────────────────────────
     async def tokenize(self, text: str) -> list[int]:

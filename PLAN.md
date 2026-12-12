@@ -6,7 +6,8 @@ unloading models based on what is waiting in the queues.
 
 Status: M0 done; M1 built (2026-12-12) — its exit test, a day of pawn on
 sallm-server, is running; UI-1 built; M2 and UI-2 built and deployed (system
-service), both M2 exit checks pass. Next: M3. See §8.
+service), both M2 exit checks pass. M3 started: session affinity and
+per-slot parking built (not deployed). See §8.
 
 ---
 
@@ -166,7 +167,8 @@ This is the part of the plan that addresses slowdowns on long conversations.
   background jobs do not overwrite the chat's cache.
 - **Session affinity**: clients send a session id (header
   `X-Session-Id`, or derived from a hash of the first messages). The same
-  session goes to the same slot.
+  session goes to the same slot. Built in M3; see §8 for how it replaces
+  llama-server's own idle-slot cache.
 - **Park KV caches in RAM**: when a slot is needed for another session, or
   the model is unloaded, save the slot's cache to RAM / tmpfs
   (`llama-server --slot-save-path`, `POST /slots/{id}?action=save|restore`)
@@ -623,6 +625,49 @@ config file, and the Overview matches `nvidia-smi`.
 - Admin API: `/admin/scheduler`, `/admin/scheduler/set`, `/admin/priority`,
   `/admin/requests?q=`; `pin` and `priority` via `/admin/set`. CLI: `pin`,
   `unpin`, `priority [add|rm|set]`, `scheduler [KEY VALUE]`.
+
+**M3 progress (2026-12-12): session affinity and per-slot parking built
+(not deployed).**
+- Found first (CPU probe, our engine build): with `--kv-unified`,
+  llama-server's `--cache-idle-slots` (on by default) moves every *idle*
+  slot into its in-process RAM cache (`--cache-ram`, 8 GB) and clears it as
+  soon as another slot gets a task. Saving such a slot gives `n_saved: 0`.
+  So M2's unload parking only kept the slot used last; the other
+  conversations lived in the engine's RAM cache and were lost with the
+  process. With `--cache-ram 0` idle slots keep their caches, `id_slot` is
+  honoured on `/v1/chat/completions`, and save → erase → restore gives the
+  cache back (165 of 169 tokens reused).
+- So sallm-server now owns the slots (`scheduler.affinity`, on by default;
+  chat engines start with `--cache-ram 0`):
+  - Session key (`sessions.py`): `X-Session-Id`, else a hash of the system
+    prompt + first user message (raw prompts: their first 8k characters),
+    stable turn after turn. Also a system-prompt hash.
+  - Each request gets a slot (`id_slot` added to the body): the
+    conversation's own idle slot; else an empty one; else, for a new
+    conversation, one with the same system prompt (prefix reuse); else the
+    least recently used. A second turn of the same conversation in flight
+    takes another slot.
+  - A slot given to another conversation is parked first (one file per
+    conversation, `s-<hash>.bin`, same folder, budget and cool-down as M2);
+    a conversation with a parked cache gets it restored into its new slot
+    before the request. Caches under `park_min_tokens` (512) are not parked.
+  - KV pool: before a request, if the other slots + this request's estimate
+    (characters / 3 + `max_tokens` or 4096) would not fit in the context,
+    the least recently used idle slots are parked and erased.
+  - Unload parks every slot under its conversation; reload restores each
+    into the slot it held, with its owner, and parked conversations wait
+    for their next turn. M2's parked files (`slot<N>.bin`) are still read.
+- UI: Overview notes "N conv in slots, M parked"; Requests has a SLOT column
+  (⇡ when the parked cache came back); Config has `affinity` and
+  `park_min_tokens`. Admin state: per-slot owner/tokens, parks, restores.
+- Checked end to end against the real engine on CPU (qwen3.5:0.8b, 926-token
+  prompts, two conversations alternating): with 1 slot every return turn
+  restored its parked cache and reused 922/926 tokens; with 2 slots each
+  stayed in its slot, nothing parked. Unit tests: 120 (10 new).
+- Not done yet in M3: checkpoint cap, `cached_tokens` / window reporting on
+  `/v1`, sallm reading the window size and sending `X-Session-Id`, the
+  30-turn pawn exit test. Deploying needs a service restart (chat engines
+  restart with `--cache-ram 0`).
 
 **M2 — Scheduler**
 - Queues, priorities, pins, eviction, placement, memory estimator; simulator

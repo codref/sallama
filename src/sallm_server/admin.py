@@ -107,6 +107,7 @@ def create_admin_app(settings: Settings, store: Store, manager: ModelManager) ->
             "park_dir": str(sch.park_dir), "park_ram_gb": sch.park_ram_bytes / 1e9,
             "page_cache_gb": sch.page_cache_bytes / 1e9, "ram_reserve_gb": sch.ram_reserve_bytes / 1e9,
             "move_to_fit": sch.move_to_fit, "load_wait": sch.load_wait,
+            "affinity": sch.affinity, "park_min_tokens": sch.park_min_tokens,
             "default_priority": settings.default_priority,
         }
 
@@ -141,6 +142,10 @@ def create_admin_app(settings: Settings, store: Store, manager: ModelManager) ->
                 "score": manager.score(name, gpus),
                 "auto_placed": item.auto_placed,
                 "restored_tokens": item.restored_tokens,
+                "sessions": manager.slot_info(item),
+                "parks": item.parks,
+                "restores": item.restores,
+                "parked": manager.parking.summary(name),
                 **queue_info(name, now),
                 "inflight": item.inflight,
                 "slots": item.spec.parallel,
