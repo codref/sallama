@@ -329,3 +329,32 @@ def test_chat_defaults():
     ms = Settings().model_settings("any:1", "completion")
     assert (ms.device, ms.ctx_size, ms.parallel) == ("CUDA0", 32768, 2)
     assert "--checkpoint-min-step" in ms.extra_args
+
+
+def test_other_v1_paths_are_forwarded(client):
+    r = client.post("/v1/systemone", json={"model": "chat:7b", "input": "x", "keep_alive": 0})
+    assert r.status_code == 200
+    path, up = engine().last
+    assert path == "/v1/systemone" and up == {"model": "chat:7b", "input": "x"}
+
+
+def test_draft_layer_is_attached(tmp_path):
+    from sallm_server.store import MT_DRAFT
+    from helpers import manifest_bytes, make_gguf
+    from sallm_server.names import ModelName
+    from sallm_server.store import MT_MODEL, MT_PARAMS
+
+    settings = Settings(home=tmp_path)
+    store = model_store(tmp_path)
+    meta = {"general.architecture": "gemma4", "gemma4.context_length": 8192}
+    layers = [(MT_MODEL, make_gguf(meta)), (MT_DRAFT, make_gguf({"general.architecture": "gemma4-assistant"})),
+              (MT_PARAMS, json.dumps({"draft_num_predict": 3}).encode())]
+    store.write_manifest(ModelName.parse("g:26b"), manifest_bytes(store, layers, {"model_format": "gguf"}))
+    manager = ModelManager(settings, store)
+    spec = manager.spec(store.get("g:26b"))
+    argv = build_argv(spec, "llama-server", 1)
+    assert argv[argv.index("--model-draft") + 1] == str(store.draft_path(store.get("g:26b")))
+    assert argv[argv.index("--spec-type") + 1] == "draft-mtp"
+    assert argv[argv.index("--spec-draft-n-max") + 1] == "3"
+    settings.models["g:26b"] = __import__("sallm_server.config", fromlist=["ModelSettings"]).ModelSettings(draft=False)
+    assert "--model-draft" not in build_argv(manager.spec(store.get("g:26b")), "llama-server", 1)

@@ -182,7 +182,15 @@ def test_parse_keep_alive_rejects_garbage():
 def test_build_argv_embedding(tmp_path):
     spec = ModelSpec(name="e:1", kind="embedding", weights=tmp_path / "w", ctx_size=8192, parallel=2, device="CUDA1")
     argv = build_argv(spec, "llama-server", 1234)
-    assert argv[argv.index("--device") + 1] == "CUDA1"
+    assert argv[argv.index("--device") + 1] == "CUDA0"  # GPU1 is the only one it sees
     assert "--embeddings" in argv
     assert argv[argv.index("--ubatch-size") + 1] == "4096"  # per slot
     assert argv[argv.index("--port") + 1] == "1234"
+
+
+def test_device_env():
+    from sallm_server.engine import device_env
+
+    assert device_env("CUDA1") == ({"CUDA_DEVICE_ORDER": "PCI_BUS_ID", "CUDA_VISIBLE_DEVICES": "1"}, "CUDA0")
+    assert device_env("CUDA0,CUDA1")[1] == "CUDA0,CUDA1"
+    assert device_env(None) == ({"CUDA_DEVICE_ORDER": "PCI_BUS_ID"}, None)

@@ -22,6 +22,7 @@ MT_MANIFEST = "application/vnd.docker.distribution.manifest.v2+json"
 MT_CONFIG = "application/vnd.docker.container.image.v1+json"
 MT_MODEL = "application/vnd.ollama.image.model"
 MT_PROJECTOR = "application/vnd.ollama.image.projector"
+MT_DRAFT = "application/vnd.ollama.image.draft"
 MT_TEMPLATE = "application/vnd.ollama.image.template"
 MT_SYSTEM = "application/vnd.ollama.image.system"
 MT_PARAMS = "application/vnd.ollama.image.params"
@@ -141,6 +142,11 @@ class Store:
 
     def projector_path(self, model: Model) -> Path | None:
         layer = model.layer(MT_PROJECTOR)
+        return self.blob_path(layer.digest) if layer else None
+
+    def draft_path(self, model: Model) -> Path | None:
+        """Small companion model for speculative decoding, if the manifest has one."""
+        layer = model.layer(MT_DRAFT)
         return self.blob_path(layer.digest) if layer else None
 
     # ── writing ──────────────────────────────────────────────────────────

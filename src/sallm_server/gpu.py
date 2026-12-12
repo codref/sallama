@@ -25,3 +25,75 @@ def vram_by_pid() -> dict[int, int]:
             continue
         usage[pid] = usage.get(pid, 0) + mib * 1024 * 1024
     return usage
+
+
+def gpu_status() -> list[dict]:
+    """Per GPU: index, name, memory used/total (bytes), utilisation %, °C, and
+    the process ids on it."""
+    if not shutil.which("nvidia-smi"):
+        return []
+    try:
+        gpus = subprocess.run(
+            ["nvidia-smi", "--query-gpu=index,uuid,name,memory.used,memory.total,utilization.gpu,temperature.gpu",
+             "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=5, check=True,
+        ).stdout
+        apps = subprocess.run(
+            ["nvidia-smi", "--query-compute-apps=gpu_uuid,pid,used_memory", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=5, check=True,
+        ).stdout
+    except (subprocess.SubprocessError, OSError):
+        return []
+    out, by_uuid = [], {}
+    for line in gpus.splitlines():
+        parts = [x.strip() for x in line.split(",")]
+        if len(parts) != 7:
+            continue
+        idx, uuid, name, used, total, util, temp = parts
+
+        def num(x):
+            try:
+                return int(float(x))
+            except ValueError:
+                return None
+
+        gpu = {
+            "index": int(idx), "name": name.replace("NVIDIA GeForce ", ""),
+            "used": (num(used) or 0) * 1024 * 1024, "total": (num(total) or 0) * 1024 * 1024,
+            "util": num(util), "temp": num(temp), "pids": {},
+        }
+        out.append(gpu)
+        by_uuid[uuid] = gpu
+    for line in apps.splitlines():
+        parts = [x.strip() for x in line.split(",")]
+        if len(parts) == 3 and parts[0] in by_uuid:
+            try:
+                by_uuid[parts[0]]["pids"][int(parts[1])] = int(parts[2]) * 1024 * 1024
+            except ValueError:
+                pass
+    return out
+
+
+def ram_status() -> dict:
+    """Host memory in bytes, from /proc/meminfo."""
+    info = {}
+    try:
+        for line in open("/proc/meminfo"):
+            key, rest = line.split(":", 1)
+            info[key] = int(rest.split()[0]) * 1024
+    except (OSError, ValueError):
+        return {}
+    return {"total": info.get("MemTotal", 0), "available": info.get("MemAvailable", 0)}
+
+
+def rss(pid: int | None) -> int:
+    """Resident memory of a process, bytes (0 if unknown)."""
+    if not pid:
+        return 0
+    try:
+        for line in open(f"/proc/{pid}/status"):
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1]) * 1024
+    except OSError:
+        pass
+    return 0

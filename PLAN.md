@@ -4,7 +4,9 @@ A replacement for Ollama on this server: one process that owns both GPUs and
 serves LLMs, embeddings, speech-to-text and text-to-speech, loading and
 unloading models based on what is waiting in the queues.
 
-Status: M0 done; M1 embeddings and chat built (2026-12-12), see §8.
+Status: M0 done; M1 built (2026-12-12) — its exit test, a day of pawn on
+sallm-server, is running; UI-1 built; M2 and UI-2 built and deployed (system
+service), both M2 exit checks pass. Next: M3. See §8.
 
 ---
 
@@ -135,7 +137,10 @@ request, each finished request, and a 1 s timer, and decides:
 3. **Load** a model when it has waiting requests and is not loaded. Choose the
    device that fits without eviction; otherwise evict.
 4. **Eviction score** = expected cost of reloading the model × how likely it
-   is to be needed again soon (request rate) ÷ memory freed. Evict the lowest
+   is to be needed again soon (request rate) ÷ memory freed. Reload cost
+   comes from the cool-down state (§5): weights still in page cache and
+   prompt caches parked = cheap; weights evicted from RAM, or sessions with
+   long prompts and nothing parked = expensive. Evict the lowest
    score first. Never evict a model with requests in flight; drain first.
 5. **Placement**: the larger card (GPU0, faster) gets the main chat model.
    GPU1 takes helpers, speech and embeddings. A model larger than one card is
@@ -172,6 +177,43 @@ This is the part of the plan that addresses slowdowns on long conversations.
   on a new task). It only helps when prompts share their start, which is why
   the sallm layout fix mattered more than the cache itself. What sallm-server
   adds is a larger cache, keyed by session, that survives model unloads.
+- **Cool-down after unload** (added 2026-12-12). Unloading a model stops
+  its llama-server process. What survives and what does not, measured right
+  after the first evictions:
+  - *Weights* stay in the Linux page cache by accident: qwen4:35b-a3b
+    (33.6 GB), gemma4:26b (15.9 GB) and gemma4:e4b (4.8 GB) were fully cached
+    after being unloaded, so reloads took 2–6 s instead of a cold disk read.
+    Nothing protects them: any large file copy or another program's memory
+    pushes them out, and sallm-server does not know whether they are still
+    there.
+  - *Prompt caches* are lost: the KV cache on the GPU and llama-server's RAM
+    prompt cache (8 GB, including gemma's checkpoints) live inside the
+    process. A conversation whose model was unloaded starts again at 0%
+    reuse: the 6–12 s turns of M0 instead of 1–3 s. This is the real cost of
+    an eviction.
+
+  The cool-down keeps an unloaded model warm for a while, in two parts:
+  1. **Park its prompt caches.** Before stopping the engine, save each busy
+     slot (`--slot-save-path`, `POST /slots/{id}?action=save`) to a tmpfs
+     folder; key the file by model, session (or a hash of the prompt's
+     start) and slot settings. On reload, restore the slots of sessions that
+     come back, before their first request. Kept for `cooldown` (default
+     30 min), within a RAM budget (default 16 GB); the oldest go to NVMe
+     beyond it, and are deleted after the cool-down. Files from a model
+     reloaded with a different context, KV type or build are discarded.
+  2. **Keep its weights in page cache on purpose.** Recently unloaded models
+     within a RAM budget (default 48 GB) are kept resident: check with
+     `mincore`, warm again with `posix_fadvise(WILLNEED)` in the background
+     when they were pushed out, release when the cool-down ends or RAM is
+     needed (speech workers, other programs come first). Not `mlock`: it
+     would take the memory from everything else.
+
+  The Overview shows unloaded-but-warm models with their parked sessions and
+  how much of the weights is cached; the Models tab shows each model as hot
+  (loaded), warm (cool-down) or cold.
+  *To verify*: slot save/restore keeps gemma's checkpoints, size of a saved
+  32k slot for gemma4:26b and qwen4:35b-a3b, and time to restore vs to
+  reprocess the prompt.
 - **Report reuse**: every response carries
   `usage.prompt_tokens_details.cached_tokens` and the model's real context window
   (`/api/show` → `context_length`, and an `X-Context-Window` header).
@@ -400,6 +442,32 @@ embeddings working (done, below).
 - Left for M1 exit: cut-over (stop Ollama, serve on 11434 as a systemd user
   or system service), then pawn runs on it for a day.
 
+**M1 finished (2026-12-12), except its exit test**
+- *Own engine*: `sallm-server engine install` clones Ollama's llama-server,
+  its libraries and the CUDA 13 backend (1.1 GB, shared blocks on btrfs: no
+  extra disk) into `~/.local/share/sallm-server/engine/<name>`, with
+  `current` pointing at the one in use (`engine list|use`). Ollama upgrades
+  or uninstalls no longer touch it. Decision: keep Ollama's build rather
+  than upstream llama.cpp for now: it supports gemma4, qwen3.5/4, the
+  decision models and the draft models Ollama ships, and it is what we
+  measured. Trying upstream is a later step.
+- *Speculative decoding*: manifests with a `draft` layer (gemma4:26b's
+  `gemma4-assistant`, qwen3.5:0.8b) get it attached as
+  `--model-draft … --spec-type draft-mtp` (as a plain draft model the engine
+  aborts), tokens per step from the model's `draft_num_predict`. gemma4:26b:
+  116 → 169–193 tok/s single requests, ~60% accepted; 20-turn bench 150
+  tok/s and 35.2 s wall vs tuned Ollama's 38.2 s (Ollama never used this
+  draft). Per-model `draft: off`. qwen4:35b-a3b's built-in MTP heads (which
+  Ollama used) were slightly slower here (34% accepted): left off.
+  gemma4:26b's split moved to 70/30 so the draft fits on GPU0.
+- *Import*: `sudo …/sallm-server import-ollama [models] [--dry-run]` reads
+  Ollama's store (root only), clones blobs into the user's store (shared
+  blocks) and gives them to the user. Not run yet.
+- *Upstream llama.cpp test* (planned below) replaced by: every model used in
+  the last two weeks loads and answers on the pinned engine (12/12).
+- Left: the exit test. Install the user service, run pawn on it for a day,
+  then compare with M0.
+
 **M1 — Proxy with one engine**
 - Install `llama-server` (CUDA build for sm_120; no CUDA toolkit is installed
   yet, so use a prebuilt release or a container).
@@ -409,23 +477,173 @@ embeddings working (done, below).
 - Exit: pawn runs against sallm-server for a full day with nothing else
   changed.
 
+**UI-1 progress (2026-12-12): built.**
+- Admin API (`admin.py`) on `$XDG_RUNTIME_DIR/sallm-server.sock`, mode 600;
+  not reachable on the network port. State, models, logs, config; load,
+  unload, reload (waits for in-flight requests), set, config reload, pull,
+  delete. The UI polls `/admin/state` once a second instead of an event
+  stream: simpler, and fast enough.
+- `sallm-server top` (Textual, `[ui]` extra): Overview, Models (edit dialog,
+  pull with progress, delete with confirm), Logs. Subcommands `load`,
+  `unload`, `reload`, `set`, `config [show|reload]`.
+- Edits go to `~/.config/sallm-server/config.yaml` (default path now) with
+  comments kept and a `.bak`; values are checked first. keep_alive applies at
+  once; device, context and slots flag the model "settings changed" until
+  reloaded. Per-model `keep_alive` added.
+- Request and load stats kept in memory for 15 minutes (`stats.py`): reuse %,
+  tok/s, failures, loads.
+- Tests: 88 unit (admin API, config round trip, stats, the UI driven
+  headless against the fake engine), 5 live.
+
+**Found while preparing the cut-over (2026-12-12)**
+- Used in the last two weeks (Ollama's log): 12 models, all pulled (95 GB).
+  The registry now has newer builds of three tags than Ollama's copies
+  (gemma4:26b 18.7 GB vs 17 GB, qwen3.5:0.8b, qwen3.5:4b).
+- All chat models carry their own Jinja template; all load and answer.
+  `d1-omni:600m` and `d3:4b` are "decision" models served only on
+  llama-server's `/v1/systemone`: any other `/v1/*` path is now forwarded to
+  the model's engine.
+- Engines see only their own GPUs (`CUDA_VISIBLE_DEVICES`, PCI order):
+  llama-server opened a context on every visible card, ~0.3 GB wasted each.
+- `--n-gpu-layers 999` removed: it overrode `--fit`, so a model larger than
+  the cards could not spill to RAM. qwen4:35b-a3b (37 GB) now loads in 7.6 s.
+- Chat models over 13 GB use both GPUs unless set otherwise.
+- gemma4:26b on both GPUs: 106 tok/s, prompt 6.0 s over the 20-turn bench
+  (tuned Ollama: 125 tok/s, 3.4 s, but with the older, smaller build).
+  `--tensor-split 75,25` (more on the faster GPU0): 116 tok/s, 5.0 s, set in
+  the config. Separate slots, batch 1024 or checkpoint spacing did not move
+  generation speed. Re-measure after the cut-over with GPU0 free.
+- Files: `deploy/sallm-server.service` (user service), `deploy/check.sh`,
+  `deploy/cutover.md`.
+
+**First use after stopping Ollama (2026-12-12)**: qwen4:35b-a3b, then
+gemma4:26b failed: qwen4 still held 24 GB over both cards for its
+keep_alive, and M1 never unloaded anything to make room (Ollama does).
+Stopgap until M2: a load that fails for lack of GPU memory unloads one idle
+model (on the GPUs it needs, largest first, never one with requests in
+flight) and tries again, until it fits or nothing idle is left. Checked live:
+qwen4 → 26b → qwen4 → e4b → 26b, 2–6 s each, the embedder stayed loaded.
+Notes: a fixed `--tensor-split` turns off `--fit`, so that model fails
+instead of spilling to RAM; llama-server sometimes aborts on an assert
+rather than reporting out of memory (detected from the whole run's log). Load
+errors now show llama-server's error lines, not the log. M2 should place
+models before loading instead of reacting to failures.
+
 **UI-1 (with the cut-over, before M2)**: admin API on the Unix socket;
 `sallm-server top` with Overview, Models and Logs; subcommands `load`,
 `unload`, `set`, `config show|reload`; edits saved to the YAML. Exit: a
 model can be pulled, configured, loaded and deleted without opening the
 config file, and the Overview matches `nvidia-smi`.
 
+**M2 progress (2026-12-12): built; deployed as a system service.**
+- *Verified first*: slot save/restore on our engine keeps gemma's
+  sliding-window cache across a restart. gemma4:e2b on CPU, 3k-token prompt:
+  after a restart with restore, 3,037 of 3,056 tokens reused, against 0
+  without; save 7 ms, restore 5 ms, 30 MB (~10 KB per token). Slots that hold
+  a cache report `n_prompt_tokens` in `/slots`.
+- `scheduler.py` (pure): classes and `classify` (header, client rules, model
+  rule or setting, default); `PriorityGate` (by class, then arrival); memory
+  estimate from GGUF (per-layer KV, sliding-window layers sized by window,
+  shared-KV layers skipped, `--tensor-split` honoured; gemma4:26b at 32k:
+  0.63 GB KV); eviction score = reload cost × (requests/h + recency) × class
+  weight ÷ GB freed; `choose_victims` skips pinned, busy and young models
+  (`min_residency`, unless the request outranks what the model serves).
+- `manager.py`: per-model gate admits as many requests as slots, by class;
+  loads go one at a time by class; before a load, unload by score what the
+  estimate says is in the way (a measurement from an earlier load of the
+  same settings replaces the estimate, `measured.json`); a model without its
+  own device moves to the other GPU when that avoids an eviction
+  (`move_to_fit`); out-of-memory is still caught: unload one more by score,
+  or wait up to `load_wait` for busy models. Models larger than the cards ask
+  for 80% of each card (they spill to RAM anyway). Estimate checked live:
+  embedder 2.17 GB est. vs 1.87 GB real.
+- Pins: `pin: true` per model; loaded at start (and again if the engine
+  dies), never evicted or unloaded when idle.
+- Cool-down (`cooldown.py`): unloading a chat model saves its busy slots to
+  `/dev/shm/sallm-server-<uid>/<model>/<fingerprint>/` (fingerprint = weights,
+  context, slots, KV flags, draft, engine build); loading it again restores
+  them before the first request. 30 min, 16 GB in RAM, the oldest beyond that
+  move to `~/.local/share/sallm-server/parked`. Also on server shutdown, so a
+  restart keeps the caches. Weights: page-cache share measured with
+  `mincore` every 30 s for loaded and warm models (input to the reload cost);
+  warm models' weights read back with `posix_fadvise(WILLNEED)` within 48 GB,
+  leaving 16 GB of RAM free.
+- Request classes reach the scheduler through a context variable set by an
+  ASGI middleware; each request's class, client and queue wait are logged.
+- Tests: 110 unit (17 new for the scheduler: rules, gate order and
+  cancellation, KV estimate, victims, eviction before load, move to fit, pins,
+  park/restore round trip and discard on changed settings, disk spill and
+  expiry, priority admission, classification, knobs, measured VRAM, mincore).
+- Hysteresis beyond `min_residency` not done; not needed by the replay.
+
+**M2 exit checks (2026-12-12): both pass.**
+- *Unload/reload keeps the cache* (live, system service, gemma4:26b, 12k-token
+  conversation, `bench/reload_check.py`): turns 2–3 reused 99.7%;
+  `admin unload` took 0.52 s including parking 12,107 tokens (914 MB, ~75 KB
+  per token: a full 32k slot ≈ 2.4 GB); the next turn reloaded the model,
+  restored the slot and reused **99.7%** (12,090 of 12,126 tokens; target
+  ≥ 80%, was 0%), 3.6 s including the load. Making room for 26b, the
+  scheduler unloaded gemma4:e4b before the load (no out-of-memory retry) and
+  left the embedder on GPU1.
+- *Replay* (`bench/replay.py`): the Ollama journal from 2026-12-10 to
+  2026-12-12 15:00, 5,078 requests over 2.6 days (2,026 embed, 2,020 chat,
+  1,032 systemone), through the same scheduler code on a virtual clock with
+  sallm-server's settings and measured memory. Ollama: 152 loads (77 of them
+  the embedder, reloaded after every idle timeout).
+
+  | sallm-server setting | loads | failed for memory | loads that waited |
+  |---|---|---|---|
+  | keep_alive 5m (Ollama's default then) | 125 | 0 | 2 (max 33 s) |
+  | defaults (keep_alive 30m) | **85** | 0 | 1 (28 s) |
+  | + embedder pinned | **46** | 0 | 1 (28 s) |
+
+  The waits are in the M0 benchmark (14:37–14:48 on 12-12): gemma4:26b
+  needing GPU0 while the helper model had loaded < 60 s before for the same
+  class (anti-thrash, as designed). The replay found one estimator gap: a
+  model measured on one GPU and placed on the other fell back to the formula
+  (gemma4:e4b: 7.5 GB by formula, 4.8 GB real; gemma's per-layer embeddings
+  stay in RAM). Fixed: a single-GPU measurement now carries over to the other
+  card. Limits: Ollama's log does not name each request's model, so requests
+  are given the model loaded most recently for their kind; a helper used next
+  to a main model counts as one model for both servers. Loads take no time in
+  the replay.
+- Suggested: pin the embedder (`sallm-server pin qwen3-embedding:0.6b`).
+
+**UI-2 progress (2026-12-12): built.**
+- Overview: class, queue and oldest wait, requests/min per model; pinned,
+  "moved to fit" and "restored N tok" marks; warm models with parked caches,
+  page-cache share and cool-down left; loads waiting; evictions and parked
+  RAM in the 5-minute line.
+- Models: temperature (hot / warm / cold with cached share), pin (`P`),
+  class; priority editable in the dialog.
+- Requests (tab 3): time, client, model, class, prompt and reused tokens,
+  wait, time, tok/s, result; filter by model or client.
+- Config (tab 4): scheduler settings (`e` edits), priority rules (`a` adds,
+  `x` removes), pins and model classes. Logs moved to tab 5.
+- Admin API: `/admin/scheduler`, `/admin/scheduler/set`, `/admin/priority`,
+  `/admin/requests?q=`; `pin` and `priority` via `/admin/set`. CLI: `pin`,
+  `unpin`, `priority [add|rm|set]`, `scheduler [KEY VALUE]`.
+
 **M2 — Scheduler**
 - Queues, priorities, pins, eviction, placement, memory estimator; simulator
   and replay of the Ollama logs.
+- Cool-down part 1 moved here from M3: park prompt caches when the
+  scheduler (or today's out-of-memory stopgap) unloads a model, restore on
+  reload. Unloads already happen, and each one costs a full prompt reprocess
+  for every open conversation on that model. Part 2 (weights kept in page
+  cache) with it, as an input to the eviction score.
 - Exit: in the replay, fewer loads than Ollama's 85 / 2 days, and no requests
   failing for lack of memory.
-- UI-2: queues, priority classes and rules, pins and evictions in the UI
+- Exit also: unloading gemma4:26b mid-conversation and reloading it within
+  the cool-down keeps the next turn's reuse ≥ 80% (now 0%).
+- UI-2: hot / warm / cold state, parked sessions and page-cache residency;
+  queues, priority classes and rules, pins and evictions in the UI
   (Overview queue columns, Requests screen, Config screen, `pin`,
   `priority`).
 
 **M3 — Context and KV**
-- Several slots, session affinity, checkpoint cap, KV parking in RAM,
+- Several slots, session affinity, checkpoint cap, parking idle slots when
+  a slot is needed for another session (parking on unload is in M2),
   reporting of `cached_tokens` and window size. sallm reads the window size
   from the server.
 - Exit: on a 30-turn pawn conversation, ≥ 90% of prompt tokens reused per

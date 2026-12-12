@@ -1,0 +1,18 @@
+# User service: runs as you, keeps models in ~/.local/share/sallm-server.
+# Install: see deploy/cutover.md
+[Unit]
+Description=sallm-server: local model server (Ollama-compatible API on 127.0.0.1:11434)
+After=network.target
+
+[Service]
+ExecStart=%h/projects/sallm-server/.venv/bin/sallm-server serve
+Restart=on-failure
+RestartSec=3
+# Stop sends SIGTERM to the server, which stops its engines; anything left
+# over is killed with the rest of the cgroup.
+KillMode=mixed
+TimeoutStopSec=30
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=default.target

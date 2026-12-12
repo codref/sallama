@@ -1,0 +1,26 @@
+# System service: starts at boot like Ollama's did, but runs as operatore so
+# it uses the same models, config (~/.config/sallm-server/config.yaml),
+# logs and engine as `sallm-server` run by hand.
+# Install: see deploy/cutover.md ("System service").
+[Unit]
+Description=sallm-server: local model server (Ollama-compatible API on 127.0.0.1:11434)
+After=network.target
+
+[Service]
+User=operatore
+Group=operatore
+ExecStart=/home/operatore/projects/sallm-server/.venv/bin/sallm-server serve
+# Admin socket for `sallm-server top` and the CLI: /run/sallm-server/admin.sock
+# (mode 600, owner operatore). The CLI finds it there on its own.
+RuntimeDirectory=sallm-server
+RuntimeDirectoryMode=0700
+Restart=on-failure
+RestartSec=3
+# SIGTERM to the server: it parks chat caches (to /dev/shm) and stops its
+# engines; anything left over is killed with the rest of the cgroup.
+KillMode=mixed
+TimeoutStopSec=60
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target

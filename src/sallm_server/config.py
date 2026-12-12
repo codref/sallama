@@ -8,14 +8,60 @@ this box, so no file is needed to start.
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import yaml
 
-# Ollama ships a CUDA build of llama-server for these cards (sm_120). It needs
-# the CUDA backend pointed at explicitly; without it it sees no GPU.
-_OLLAMA_LIB = Path("/usr/local/lib/ollama")
+from .engines import OLLAMA_LIB as _OLLAMA_LIB
+from .engines import default_root, engine_env
+from .scheduler import Rule, check_priority
+
+
+_DURATION = re.compile(r"(\d+(?:\.\d+)?)(ms|s|m|h)")
+_UNITS = {"ms": 0.001, "s": 1, "m": 60, "h": 3600}
+
+
+def parse_keep_alive(value, default: float) -> float:
+    """Seconds to keep a model after its last request. Negative = forever.
+
+    Accepts what Ollama accepts: a number of seconds, or a duration string
+    like "30s", "5m", "1h30m", "-1".
+    """
+    if value is None or value == "":
+        return default
+    if isinstance(value, bool):
+        raise ValueError(f"invalid keep_alive {value!r}")
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = str(value).strip()
+    try:
+        return float(text)
+    except ValueError:
+        pass
+    sign = -1.0 if text.startswith("-") else 1.0
+    parts = _DURATION.findall(text.lstrip("-"))
+    if not parts or "".join(n + u for n, u in parts) != text.lstrip("-"):
+        raise ValueError(f"invalid keep_alive {value!r}")
+    return sign * sum(float(n) * _UNITS[u] for n, u in parts)
+
+
+def default_config_path() -> Path:
+    xdg = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(xdg) / "sallm-server" / "config.yaml"
+
+
+SYSTEM_RUN_DIR = Path("/run/sallm-server")  # RuntimeDirectory of the system service
+
+
+def _default_socket() -> Path:
+    # The system service has no XDG_RUNTIME_DIR; its folder exists while it
+    # runs, so server and CLI agree on the socket either way.
+    if SYSTEM_RUN_DIR.is_dir():
+        return SYSTEM_RUN_DIR / "admin.sock"
+    run = os.environ.get("XDG_RUNTIME_DIR")
+    return Path(run) / "sallm-server.sock" if run else _default_home() / "admin.sock"
 
 
 def _default_home() -> Path:
@@ -27,13 +73,9 @@ def _default_home() -> Path:
 class EngineSettings:
     """How to start llama-server."""
 
+    # Default: our pinned copy (`sallm-server engine install`), else Ollama's.
     llama_server: str = str(_OLLAMA_LIB / "llama-server")
-    env: dict[str, str] = field(
-        default_factory=lambda: {
-            "LD_LIBRARY_PATH": f"{_OLLAMA_LIB / 'cuda_v13'}:{_OLLAMA_LIB}",
-            "GGML_BACKEND_PATH": str(_OLLAMA_LIB / "cuda_v13" / "libggml-cuda.so"),
-        }
-    )
+    env: dict[str, str] = field(default_factory=lambda: engine_env(_OLLAMA_LIB))
     # Seconds to wait for a model to load before giving up.
     start_timeout: float = 180.0
 
@@ -46,6 +88,47 @@ class ModelSettings:
     ctx_size: int | None = None
     parallel: int | None = None
     extra_args: list[str] = field(default_factory=list)
+    keep_alive: float | None = None  # seconds; negative = never unload
+    draft: bool | None = None  # speculative decoding with the manifest's draft layer; None = on
+    pin: bool | None = None  # always loaded, never evicted or unloaded when idle
+    priority: str | None = None  # class of its requests unless a client rule or header says otherwise
+
+
+def _default_park_dir() -> Path:
+    # tmpfs (half of RAM here): parked prompt caches are written and read at RAM speed.
+    return Path("/dev/shm") / f"sallm-server-{os.getuid()}"
+
+
+@dataclass
+class SchedulerSettings:
+    """Eviction, anti-thrash and cool-down knobs (PLAN.md §4, §5)."""
+
+    # A model stays at least this long before a request of the same or a
+    # lower class may evict it.
+    min_residency: float = 60.0
+    # How long an unloaded model stays warm: parked prompt caches kept and
+    # its weights held in page cache.
+    cooldown: float = 30 * 60
+    # Save chat slots before unloading and restore them on reload.
+    parking: bool = True
+    park_dir: Path = field(default_factory=lambda: _default_park_dir())
+    park_ram_bytes: int = 16 * 10**9  # beyond this, the oldest parked caches move to disk
+    page_cache_bytes: int = 48 * 10**9  # weights of recently unloaded models kept in RAM
+    # RAM left for everything else before warming weights back into page cache.
+    ram_reserve_bytes: int = 16 * 10**9
+    # Placing a model on another GPU than its default when that avoids an
+    # eviction (only for models without a device of their own).
+    move_to_fit: bool = True
+    # How long a load waits for busy models to finish when nothing else can make room.
+    load_wait: float = 60.0
+
+
+# Scheduler knobs that `sallm-server scheduler KEY VALUE` and the UI may change.
+SCHEDULER_KEYS = {
+    "min_residency": "duration", "cooldown": "duration", "parking": "bool", "park_ram_gb": "gb",
+    "page_cache_gb": "gb", "ram_reserve_gb": "gb", "move_to_fit": "bool", "load_wait": "duration",
+    "default_priority": "priority",
+}
 
 
 @dataclass
@@ -54,6 +137,12 @@ class Settings:
     host: str = "127.0.0.1"
     port: int = 11434
     registry: str = "https://registry.ollama.ai"
+    # The file edits from the admin API and the UI are saved to.
+    config_path: Path = field(default_factory=default_config_path)
+    # Admin API (UI, CLI): Unix socket only, never the network.
+    admin_socket: Path = field(default_factory=_default_socket)
+    # Set from the command line (serve --host/--port); a reload keeps them.
+    cli_overrides: dict = field(default_factory=dict)
     # Unload a model this long after its last request (Ollama's keep_alive).
     keep_alive: float = 30 * 60
     engine: EngineSettings = field(default_factory=EngineSettings)
@@ -85,6 +174,15 @@ class Settings:
         )
     )
     models: dict[str, ModelSettings] = field(default_factory=dict)
+    scheduler: SchedulerSettings = field(default_factory=SchedulerSettings)
+    # Requests' class: header X-Sallm-Priority, else these rules, else the
+    # model's own priority, else default_priority.
+    priority_rules: list[Rule] = field(default_factory=list)
+    default_priority: str = "interactive"
+    # Chat models whose files are bigger than this use both GPUs unless they
+    # set a device themselves (16 GB cards, minus room for KV cache).
+    single_gpu_max_bytes: int = 13 * 10**9
+    big_model_device: str = "CUDA0,CUDA1"
 
     @property
     def models_dir(self) -> Path:
@@ -95,16 +193,34 @@ class Settings:
         return self.home / "logs"
 
     def model_settings(self, name: str, kind: str) -> ModelSettings:
+        """Effective settings: per-model values over the defaults for its kind."""
         base = self.embedding_defaults if kind == "embedding" else self.completion_defaults
-        own = self.models.get(name)
-        if own is None:
-            return base
+        own = self.models.get(name) or ModelSettings()
+        keep = own.keep_alive if own.keep_alive is not None else base.keep_alive
         return ModelSettings(
             device=own.device or base.device,
             ctx_size=own.ctx_size or base.ctx_size,
             parallel=own.parallel or base.parallel,
             extra_args=[*base.extra_args, *own.extra_args],
+            keep_alive=keep if keep is not None else self.keep_alive,
+            draft=own.draft if own.draft is not None else base.draft,
+            pin=bool(own.pin if own.pin is not None else base.pin),
+            priority=own.priority or base.priority,
         )
+
+    def apply(self, other: "Settings") -> list[str]:
+        """Take the reloadable fields from ``other``; name the rest that differ
+        (they need a server restart). Command-line overrides stay."""
+        for name, value in self.cli_overrides.items():
+            setattr(other, name, value)
+        for name in ("keep_alive", "registry", "embedding_defaults", "completion_defaults", "models", "engine",
+                     "single_gpu_max_bytes", "big_model_device", "scheduler", "priority_rules",
+                     "default_priority"):
+            setattr(self, name, getattr(other, name))
+        return [
+            name for name in ("home", "host", "port", "admin_socket")
+            if getattr(self, name) != getattr(other, name)
+        ]
 
 
 def _model_settings(raw: dict | None) -> ModelSettings:
@@ -113,22 +229,66 @@ def _model_settings(raw: dict | None) -> ModelSettings:
         device=raw.get("device"),
         ctx_size=raw.get("ctx_size"),
         parallel=raw.get("parallel"),
-        extra_args=list(raw.get("extra_args") or []),
+        extra_args=[str(a) for a in raw.get("extra_args") or []],
+        keep_alive=parse_keep_alive(raw["keep_alive"], 0) if raw.get("keep_alive") is not None else None,
+        draft=bool(raw["draft"]) if raw.get("draft") is not None else None,
+        pin=bool(raw["pin"]) if raw.get("pin") is not None else None,
+        priority=check_priority(raw["priority"]) if raw.get("priority") else None,
     )
 
 
+def parse_bool(value) -> bool:
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    if text in ("on", "true", "yes", "1"):
+        return True
+    if text in ("off", "false", "no", "0"):
+        return False
+    raise ValueError(f"expected on or off, not {value!r}")
+
+
+def _scheduler_settings(raw: dict | None) -> SchedulerSettings:
+    raw = raw or {}
+    s = SchedulerSettings()
+    for key in ("min_residency", "cooldown", "load_wait"):
+        if raw.get(key) is not None:
+            setattr(s, key, parse_keep_alive(raw[key], getattr(s, key)))
+    for key in ("parking", "move_to_fit"):
+        if raw.get(key) is not None:
+            setattr(s, key, parse_bool(raw[key]))
+    for key in ("park_ram", "page_cache", "ram_reserve"):
+        if raw.get(f"{key}_gb") is not None:
+            setattr(s, f"{key}_bytes", int(float(raw[f"{key}_gb"]) * 10**9))
+    if raw.get("park_dir"):
+        s.park_dir = Path(raw["park_dir"]).expanduser()
+    return s
+
+
 def load_settings(path: str | Path | None = None) -> Settings:
-    path = path or os.environ.get("SALLM_SERVER_CONFIG")
+    """``path``, else $SALLM_SERVER_CONFIG, else ~/.config/sallm-server/config.yaml
+    (which need not exist: edits create it)."""
+    path = Path(path or os.environ.get("SALLM_SERVER_CONFIG") or default_config_path()).expanduser()
     raw: dict = {}
-    if path:
-        raw = yaml.safe_load(Path(path).read_text()) or {}
+    if path.exists():
+        raw = yaml.safe_load(path.read_text()) or {}
     s = Settings()
+    s.config_path = path
     if "home" in raw:
         s.home = Path(raw["home"]).expanduser()
     s.host = raw.get("host", s.host)
     s.port = int(raw.get("port", s.port))
     s.registry = raw.get("registry", s.registry).rstrip("/")
-    s.keep_alive = float(raw.get("keep_alive", s.keep_alive))
+    s.keep_alive = parse_keep_alive(raw.get("keep_alive"), s.keep_alive)
+    if raw.get("admin_socket"):
+        s.admin_socket = Path(raw["admin_socket"]).expanduser()
+    if os.environ.get("SALLM_SERVER_HOME"):
+        s.home = Path(os.environ["SALLM_SERVER_HOME"]).expanduser()
+    elif raw.get("home"):
+        s.home = Path(raw["home"]).expanduser()
+    root = default_root(s.home)
+    s.engine.llama_server = str(root / "llama-server")
+    s.engine.env = engine_env(root)
     eng = raw.get("engine") or {}
     if "llama_server" in eng:
         s.engine.llama_server = eng["llama_server"]
@@ -141,6 +301,14 @@ def load_settings(path: str | Path | None = None) -> Settings:
     if "completion_defaults" in raw:
         s.completion_defaults = _model_settings(raw["completion_defaults"])
     s.models = {name: _model_settings(m) for name, m in (raw.get("models") or {}).items()}
+    s.scheduler = _scheduler_settings(raw.get("scheduler"))
+    s.priority_rules = [Rule.parse(r) for r in raw.get("priority_rules") or []]
+    if raw.get("default_priority"):
+        s.default_priority = check_priority(raw["default_priority"])
+    if raw.get("single_gpu_max_gb") is not None:
+        s.single_gpu_max_bytes = int(float(raw["single_gpu_max_gb"]) * 10**9)
+    if raw.get("big_model_device"):
+        s.big_model_device = str(raw["big_model_device"])
 
     if os.environ.get("SALLM_SERVER_HOME"):
         s.home = Path(os.environ["SALLM_SERVER_HOME"]).expanduser()

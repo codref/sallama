@@ -29,6 +29,24 @@ class InputTooLong(EngineError):
     pass
 
 
+class OutOfMemory(EngineError):
+    """The model did not fit in the memory left on its device(s)."""
+
+
+_OOM_MARKERS = ("out of memory", "unable to allocate", "failed to allocate", "failed to fit")
+
+
+def load_error(name: str, code: int | None, log_tail: str) -> EngineError:
+    """A short error from llama-server's log: its error lines, not the whole log."""
+    lines = log_tail.strip().splitlines()
+    errors = [line.split(" E ", 1)[-1].strip() for line in lines if " E " in line]
+    detail = "; ".join(dict.fromkeys(errors[-4:])) or (lines[-1] if lines else "no log")
+    text = log_tail.lower()
+    if any(m in text for m in _OOM_MARKERS):
+        return OutOfMemory(f"{name} does not fit in free GPU memory ({detail})")
+    return EngineError(f"llama-server for {name} exited (code {code}): {detail}")
+
+
 class UpstreamError(EngineError):
     """llama-server answered a request with an error status."""
 
@@ -60,7 +78,22 @@ class ModelSpec:
     parallel: int = 1
     device: str | None = None
     projector: Path | None = None
+    draft: Path | None = None  # companion model for speculative decoding
+    draft_tokens: int = 3
     extra_args: list[str] = field(default_factory=list)
+    # Where llama-server may save and restore slots (parked prompt caches).
+    # Derived from the other fields, so not part of equality.
+    slot_dir: Path | None = field(default=None, compare=False)
+
+    def fingerprint(self, engine: str = "") -> str:
+        """Identifies the KV layout: a parked cache restores only into an
+        engine started with the same weights, context, slots, KV type and
+        build. The GPU does not matter (saved state is host format)."""
+        import hashlib
+
+        key = json.dumps([str(self.weights), self.ctx_size, self.parallel, str(self.draft or ""),
+                          str(self.projector or ""), self.extra_args, engine], sort_keys=True)
+        return hashlib.sha1(key.encode()).hexdigest()[:12]
 
     @property
     def ctx_per_slot(self) -> int:
@@ -93,6 +126,23 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
+def device_env(device: str | None) -> tuple[dict[str, str], str | None]:
+    """Show the engine only its own GPUs.
+
+    llama-server opens a CUDA context (a few hundred MB) on every GPU it can
+    see, used or not. So "CUDA1" becomes CUDA_VISIBLE_DEVICES=1 and, inside
+    the engine, CUDA0. Indices follow nvidia-smi (PCI bus order).
+    """
+    env = {"CUDA_DEVICE_ORDER": "PCI_BUS_ID"}
+    if not device:
+        return env, None
+    ids = [d.strip().upper().removeprefix("CUDA") for d in device.split(",") if d.strip()]
+    if not all(i.isdigit() for i in ids):
+        return env, device  # something else (e.g. Vulkan0): pass through
+    env["CUDA_VISIBLE_DEVICES"] = ",".join(ids)
+    return env, ",".join(f"CUDA{n}" for n in range(len(ids)))
+
+
 def build_argv(spec: ModelSpec, binary: str, port: int) -> list[str]:
     argv = [
         binary,
@@ -103,11 +153,13 @@ def build_argv(spec: ModelSpec, binary: str, port: int) -> list[str]:
         "--no-webui",
         "--ctx-size", str(spec.ctx_size),
         "--parallel", str(spec.parallel),
-        "--n-gpu-layers", "999",
-        "--flash-attn", "auto",
+        # No --n-gpu-layers: with --fit (on by default) llama-server puts as
+        # much on the GPU(s) as fits and the rest in RAM; forcing all layers
+        # makes a model larger than the cards fail to load.
     ]
-    if spec.device:
-        argv += ["--device", spec.device]
+    _, device = device_env(spec.device)
+    if device:
+        argv += ["--device", device]
     if spec.kind == "embedding":
         # A whole input must fit in one physical batch to be embedded.
         argv += [
@@ -121,6 +173,14 @@ def build_argv(spec: ModelSpec, binary: str, port: int) -> list[str]:
         argv += ["--kv-unified", "--jinja"]
     if spec.projector:
         argv += ["--mmproj", str(spec.projector)]
+    if spec.slot_dir:
+        argv += ["--slot-save-path", str(spec.slot_dir)]
+    if spec.draft:
+        # Ollama's draft layers (e.g. gemma4-assistant) attach to the main
+        # model's context like built-in MTP heads; as a plain draft model
+        # the engine aborts. gemma4:26b: 116 -> 169-193 tok/s, ~60% accepted.
+        argv += ["--model-draft", str(spec.draft), "--spec-type", "draft-mtp",
+                 "--spec-draft-n-max", str(spec.draft_tokens)]
     return argv + list(spec.extra_args)
 
 
@@ -134,6 +194,7 @@ class LlamaServer:
         self.loaded_at = 0.0
         self.load_seconds = 0.0
         self._client: httpx.AsyncClient | None = None
+        self._log_start = 0
 
     @property
     def base_url(self) -> str:
@@ -151,7 +212,8 @@ class LlamaServer:
         self.port = free_port()
         argv = build_argv(self.spec, self.settings.llama_server, self.port)
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
-        env = {**os.environ, **self.settings.env}
+        self._log_start = self.log_path.stat().st_size if self.log_path.exists() else 0
+        env = {**os.environ, **self.settings.env, **device_env(self.spec.device)[0]}
         started = time.monotonic()
         with open(self.log_path, "ab") as log:
             log.write(f"\n=== start {time.ctime()}: {' '.join(argv)}\n".encode())
@@ -173,10 +235,7 @@ class LlamaServer:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if not self.alive:
-                raise EngineError(
-                    f"llama-server for {self.spec.name} exited "
-                    f"(code {self.proc.returncode}):\n{self.log_tail()}"
-                )
+                raise load_error(self.spec.name, self.proc.returncode, self.log_tail(2000))
             try:
                 resp = await self._client.get("/health", timeout=2.0)
                 if resp.status_code == 200:
@@ -187,10 +246,14 @@ class LlamaServer:
         raise EngineError(f"{self.spec.name} did not load within {timeout:.0f}s:\n{self.log_tail()}")
 
     def log_tail(self, lines: int = 20) -> str:
+        """Last lines written since this start (the file keeps older runs)."""
         try:
-            return "\n".join(self.log_path.read_text(errors="replace").splitlines()[-lines:])
+            with open(self.log_path, "rb") as f:
+                f.seek(self._log_start)
+                text = f.read().decode(errors="replace")
         except FileNotFoundError:
             return ""
+        return "\n".join(text.splitlines()[-lines:])
 
     async def stop(self) -> None:
         if self._client is not None:
@@ -204,6 +267,20 @@ class LlamaServer:
         except asyncio.TimeoutError:
             self.proc.kill()
             await self.proc.wait()
+
+    # ── slots (parking) ──────────────────────────────────────────────────
+    async def slots(self) -> list[dict]:
+        """Each slot: id, is_processing, and n_prompt_tokens when it holds a cache."""
+        resp = await self._client.get("/slots", timeout=10.0)
+        resp.raise_for_status()
+        return list(resp.json())
+
+    async def save_slot(self, slot: int, filename: str) -> dict:
+        """Write a slot's cache to ``slot_dir/filename``: n_saved tokens, n_written bytes."""
+        return await self.request(f"/slots/{slot}?action=save", {"filename": filename})
+
+    async def restore_slot(self, slot: int, filename: str) -> dict:
+        return await self.request(f"/slots/{slot}?action=restore", {"filename": filename})
 
     # ── requests ─────────────────────────────────────────────────────────
     async def tokenize(self, text: str) -> list[int]:

@@ -24,6 +24,7 @@ from .gpu import vram_by_pid
 from .manager import ModelManager
 from .names import ModelName
 from .pull import pull
+from .scheduler import RequestInfo, current_request
 from .store import MT_LICENSE, MT_SYSTEM, MT_TEMPLATE, Model, ModelNotFound, Store
 
 
@@ -72,6 +73,7 @@ async def embed(
                 ids = await engine.tokenize(item) if isinstance(item, str) else list(item)
                 cut.append(ids[: max(1, limit - 2)])
             vectors, tokens = await engine.embed(cut)
+    manager.stats.request(model.name.display, seconds=time.monotonic() - started, prompt_tokens=tokens)
     if dimensions:
         if dimensions < 1:
             raise APIError(400, "dimensions must be positive")
@@ -115,8 +117,10 @@ async def _open_stream(manager: ModelManager, name: str, keep_alive, path: str, 
         engine = loaded.engine
         load_s = engine.load_seconds if engine.loaded_at >= requested_at else 0.0
         resp = await stack.enter_async_context(engine.stream(path, body))
-    except BaseException:
+    except BaseException as exc:
         await stack.aclose()
+        if isinstance(exc, Exception) and not isinstance(exc, ModelNotFound):
+            manager.stats.request(name, ok=False, error=str(exc)[:300])
         raise
     return stack, resp, load_s
 
@@ -158,15 +162,28 @@ async def ollama_reply(
     stack, resp, load_s = await _open_stream(manager, name, keep_alive, path, up)
     conv = chat.OllamaStream(name, generate=generate, load_seconds=load_s)
 
+    def record(error: str = "") -> None:
+        st = conv.stats()
+        manager.stats.request(
+            name, ok=not error, error=error, seconds=st["total_duration"] / 1e9 - load_s,
+            prompt_tokens=st["prompt_eval_count"], cached_tokens=st.get("prompt_cache_count", -1),
+            gen_tokens=st["eval_count"], gen_ms=st["eval_duration"] / 1e6,
+        )
+
     if not stream:
         try:
             async for event in chat.sse_events(resp.aiter_lines()):
                 conv.feed(event)
+        except Exception as exc:
+            record(str(exc)[:300])
+            raise
         finally:
             await stack.aclose()
+        record()
         return JSONResponse(conv.whole())
 
     async def lines():
+        error = ""
         try:
             async for event in chat.sse_events(resp.aiter_lines()):
                 for out in conv.feed(event):
@@ -174,11 +191,24 @@ async def ollama_reply(
             for out in conv.finish():
                 yield json.dumps(out) + "\n"
         except Exception as exc:  # headers are gone: report in the stream
+            error = str(exc)[:300]
             yield json.dumps({"error": str(exc)}) + "\n"
         finally:
             await stack.aclose()
+            record(error)
 
     return StreamingResponse(lines(), media_type="application/x-ndjson")
+
+
+def _last_stats(tail: bytes) -> dict | None:
+    """The last SSE event with timings or usage, from the end of a stream."""
+    for line in reversed(tail.decode(errors="replace").splitlines()):
+        if line.startswith("data:") and ('"timings"' in line or '"usage"' in line):
+            try:
+                return json.loads(line[5:])
+            except json.JSONDecodeError:
+                return None
+    return None
 
 
 # ── helpers ──────────────────────────────────────────────────────────────────
@@ -245,6 +275,32 @@ def _texts(raw, *, allow_tokens: bool) -> list:
 
 # ── app ──────────────────────────────────────────────────────────────────────
 
+class _WhoIsAsking:
+    """Note who sent each request, for its priority class and the request log.
+
+    Plain ASGI (not BaseHTTPMiddleware), so the context variable also holds
+    while a streamed response is being sent."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers") or []}
+        info = RequestInfo(
+            client=headers.get("x-sallm-client", "")[:64],
+            addr=(scope.get("client") or ("",))[0] or "",
+            user_agent=headers.get("user-agent", ""),
+            header=headers.get("x-sallm-priority"),
+        )
+        token = current_request.set(info)
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            current_request.reset(token)
+
+
 def create_app(
     settings: Settings | None = None,
     store: Store | None = None,
@@ -263,6 +319,7 @@ def create_app(
             await manager.shutdown()
 
     app = FastAPI(title="sallm-server", version=__version__, lifespan=lifespan)
+    app.add_middleware(_WhoIsAsking)
     app.state.settings, app.state.store, app.state.manager = settings, store, manager
 
     def ollama_error(status: int, message: str) -> JSONResponse:
@@ -529,18 +586,44 @@ def create_app(
             up.setdefault(key, value)  # Modelfile parameters are defaults only
         up["model"] = name
 
+        started = time.monotonic()
+
+        def record(reply: dict | None, error: str = "") -> None:
+            reply = reply or {}
+            t, usage = reply.get("timings") or {}, reply.get("usage") or {}
+            manager.stats.request(
+                name, ok=not error, error=error, seconds=time.monotonic() - started,
+                prompt_tokens=int(usage.get("prompt_tokens") or 0),
+                cached_tokens=int(t["cache_n"]) if "cache_n" in t else -1,
+                gen_tokens=int(usage.get("completion_tokens") or t.get("predicted_n") or 0),
+                gen_ms=float(t.get("predicted_ms") or 0),
+            )
+
         if not up.get("stream"):
-            async with manager.use(name, keep_alive) as loaded:
-                return JSONResponse(await loaded.engine.request(path, up))
+            try:
+                async with manager.use(name, keep_alive) as loaded:
+                    reply = await loaded.engine.request(path, up)
+            except Exception as exc:
+                record(None, str(exc)[:300])
+                raise
+            record(reply)
+            return JSONResponse(reply)
 
         stack, resp, _ = await _open_stream(manager, name, keep_alive, path, up)
 
         async def passthrough():
+            tail = b""  # the last event carries usage and timings
+            error = ""
             try:
                 async for chunk in resp.aiter_raw():
+                    tail = (tail + chunk)[-16384:]
                     yield chunk
+            except Exception as exc:
+                error = str(exc)[:300]
+                raise
             finally:
                 await stack.aclose()
+                record(_last_stats(tail), error)
 
         return StreamingResponse(passthrough(), media_type="text/event-stream")
 
@@ -551,5 +634,15 @@ def create_app(
     @app.post("/v1/completions")
     async def v1_completions(request: Request):
         return await v1_passthrough(request, "/v1/completions")
+
+    @app.post("/v1/{rest:path}")
+    async def v1_other(rest: str, request: Request):
+        """Any other llama-server endpoint (e.g. /v1/rerank, /v1/systemone),
+        forwarded unchanged to the engine of the model named in the body."""
+        body = await _json(request)
+        name = _name_from(body)
+        store.get(name)
+        async with manager.use(name, body.pop("keep_alive", None)) as loaded:
+            return JSONResponse(await loaded.engine.request(f"/v1/{rest}", {**body, "model": name}))
 
     return app
