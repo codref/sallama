@@ -67,6 +67,23 @@ class Settings:
             extra_args=["--cache-type-k", "q8_0", "--cache-type-v", "q8_0", "--flash-attn", "on"],
         )
     )
+    # Chat models: 32k context shared by 2 slots, 8-bit KV cache, as tuned for
+    # Ollama in M0. Measured 2026-12-12 (bench/cache_bench.py, gemma4:e4b):
+    # - one GPU: splitting over both crossed the x4 link, prompt 3x slower;
+    #   models too big for one card set device "CUDA0,CUDA1" themselves.
+    # - a context checkpoint after every request: sliding-window models
+    #   (gemma) can only reuse the cache up to a checkpoint, and the default
+    #   spacing (8192 tokens) cut reuse from 87% to 75%. Capped at 8 per
+    #   slot; they live in host RAM (~0.2 GB each for gemma4:e4b).
+    completion_defaults: ModelSettings = field(
+        default_factory=lambda: ModelSettings(
+            device="CUDA0", ctx_size=32768, parallel=2,
+            extra_args=[
+                "--cache-type-k", "q8_0", "--cache-type-v", "q8_0", "--flash-attn", "on",
+                "--checkpoint-min-step", "0", "--ctx-checkpoints", "8",
+            ],
+        )
+    )
     models: dict[str, ModelSettings] = field(default_factory=dict)
 
     @property
@@ -78,7 +95,7 @@ class Settings:
         return self.home / "logs"
 
     def model_settings(self, name: str, kind: str) -> ModelSettings:
-        base = self.embedding_defaults if kind == "embedding" else ModelSettings()
+        base = self.embedding_defaults if kind == "embedding" else self.completion_defaults
         own = self.models.get(name)
         if own is None:
             return base
@@ -121,6 +138,8 @@ def load_settings(path: str | Path | None = None) -> Settings:
         s.engine.start_timeout = float(eng["start_timeout"])
     if "embedding_defaults" in raw:
         s.embedding_defaults = _model_settings(raw["embedding_defaults"])
+    if "completion_defaults" in raw:
+        s.completion_defaults = _model_settings(raw["completion_defaults"])
     s.models = {name: _model_settings(m) for name, m in (raw.get("models") or {}).items()}
 
     if os.environ.get("SALLM_SERVER_HOME"):

@@ -155,11 +155,6 @@ def test_ps_and_keep_alive_zero(client):
     assert client.get("/api/ps").json()["models"] == []
 
 
-def test_chat_not_implemented_yet(client):
-    assert client.post("/api/chat", json={"model": "chat:7b"}).status_code == 501
-    assert client.post("/v1/chat/completions", json={"model": "chat:7b"}).status_code == 501
-
-
 def test_delete(client):
     assert client.request("DELETE", "/api/delete", json={"model": "chat:7b"}).status_code == 200
     assert {m["name"] for m in client.get("/api/tags").json()["models"]} == {"qwen3-embedding:0.6b"}

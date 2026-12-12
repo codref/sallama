@@ -42,6 +42,7 @@ except ImportError:
     TURN_QUESTION_KEY = None
 
 OLLAMA = "http://localhost:11434"
+SERVER = OLLAMA  # --url
 
 SYSTEM_EXTRA = (
     "You are Bob, a home assistant for a small software consultancy. "
@@ -114,7 +115,7 @@ def ollama_chat(model: str, messages: list[dict], *, num_predict: int, num_ctx: 
         "options": {"num_predict": num_predict, "temperature": 0, "seed": 7, "num_ctx": num_ctx},
     }
     req = urllib.request.Request(
-        f"{OLLAMA}/api/chat", json.dumps(body).encode(), {"Content-Type": "application/json"}
+        f"{SERVER}/api/chat", json.dumps(body).encode(), {"Content-Type": "application/json"}
     )
     with urllib.request.urlopen(req, timeout=900) as resp:
         return json.load(resp)
@@ -150,7 +151,10 @@ def main() -> int:
     ap.add_argument("--num-ctx", type=int, default=16384)
     ap.add_argument("--answer-tokens", type=int, default=300)
     ap.add_argument("--out", default=str(Path(__file__).parent / "results"))
+    ap.add_argument("--url", default=OLLAMA, help="server to test (default: Ollama)")
     args = ap.parse_args()
+    global SERVER
+    SERVER = args.url.rstrip("/")
     controller_model = args.controller_model or args.model
 
     profile = ModelProfile(
@@ -165,6 +169,7 @@ def main() -> int:
     history: list[dict] = []
     turns = []
     calls = []  # (kind, prompt_eval_count) in send order, to match log lines
+    direct_reuse = []
     for i in range(args.turns):
         q = QUESTIONS[i % len(QUESTIONS)]
         msg = user(q)
@@ -194,6 +199,7 @@ def main() -> int:
         res = ollama_chat(args.model, messages, num_predict=args.answer_tokens, num_ctx=args.num_ctx)
         wall = time.time() - t0
         calls.append(("main", res["prompt_eval_count"]))
+        direct_reuse.append(res.get("prompt_cache_count", -1))  # sallm-server only
         answer = res["message"]["content"]
         history[-1] = user(q)
         history.append(assistant(answer))
@@ -209,8 +215,9 @@ def main() -> int:
         print(f"turn {i+1:2d}: prompt {res['prompt_eval_count']:5d} tok, "
               f"{turns[-1]['prompt_ms']:5d} ms prompt, {wall:5.1f} s wall", flush=True)
 
+    # sallm-server reports reuse in the reply; Ollama only in its log.
     # Match our calls to log lines by token count, in order.
-    log = log_prompts(since)
+    log = [] if all(r >= 0 for r in direct_reuse) else log_prompts(since)
     pos = 0
     main_reuse = []
     for kind, n in calls:
@@ -220,6 +227,8 @@ def main() -> int:
         pos += 1
         if kind == "main":
             main_reuse.append(reused)
+    if all(r >= 0 for r in direct_reuse):
+        main_reuse = direct_reuse
     for t, reused in zip(turns, main_reuse):
         t["reused_tokens"] = reused
         t["reused_pct"] = round(100 * reused / t["prompt_tokens"], 1) if reused >= 0 else None
@@ -228,6 +237,7 @@ def main() -> int:
     total_reused = sum(max(0, t["reused_tokens"]) for t in turns)
     summary = {
         "label": args.label,
+        "server": SERVER,
         "model": args.model,
         "controller_model": controller_model,
         "sallm": str(Path(sys.modules["sallm"].__file__).parent),

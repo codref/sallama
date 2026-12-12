@@ -4,7 +4,7 @@ A replacement for Ollama on this server: one process that owns both GPUs and
 serves LLMs, embeddings, speech-to-text and text-to-speech, loading and
 unloading models based on what is waiting in the queues.
 
-Status: plan only, nothing built. Written 2026-12-12.
+Status: M0 done; M1 embeddings and chat built (2026-12-12), see §8.
 
 ---
 
@@ -94,6 +94,7 @@ clients (pawn, sallm, coworker, Open WebUI, curl)
 │ Placement ── memory estimator per (model, ctx, slots, KV type)               │
 │ Puller    ── Ollama registry, hf.co, speech manifests                        │
 │ Metrics   ── Prometheus: queue wait, load time, cache reuse, VRAM, tokens/s  │
+│ Admin     ── Unix-socket API for `sallm-server top` and CLI (§7)             │
 └──────┬──────────────────┬──────────────────┬─────────────────────────────────┘
        │ HTTP (local)     │                  │
        ▼                  ▼                  ▼
@@ -195,15 +196,99 @@ This is the part of the plan that addresses slowdowns on long conversations.
   some models only run on Ollama's own engine. Each model in use is tested on
   upstream `llama-server` in M1.
 
-## 7. Milestones
+## 7. Operator UI (terminal)
+
+One place to see what the server is doing and to change it, without editing
+YAML or reading logs. It runs in a terminal, so it also works over SSH.
+
+**Two front ends, one admin API**
+- `sallm-server top`: a full-screen terminal UI (Textual, an optional
+  `[ui]` extra) that refreshes about once a second. Read and write.
+- Plain subcommands for scripts and quick changes, the same actions without
+  the screen: `pull`, `rm`, `list`, `ps` (exist), plus `load`, `unload`,
+  `pin`, `unpin`, `set <model> <key> <value>`, `priority`, `config show`,
+  `config reload`.
+- Both talk to an **admin API** on the server (`/admin/*`), never to files or
+  engines directly, so what the UI shows is what the server believes. The
+  admin API listens only on a Unix socket
+  (`$XDG_RUNTIME_DIR/sallm-server.sock`, mode 600), not on port 11434: LAN
+  clients get inference, only the local user gets control. A live event
+  stream (`/admin/events`, server-sent events) feeds the screen; snapshots
+  (`/admin/state`) serve the subcommands.
+
+**Screens**
+
+```
+ sallm-server 0.2 · up 3h12m · 11434                       [1]Overview [2]Models [3]Requests [4]Config [5]Logs
+ GPU0 5070 Ti  ███████████░░░░░  11.2/16 GB  64%  58°C   gemma4:26b (chat, 2 slots, 1 busy)
+ GPU1 5060 Ti  ████░░░░░░░░░░░░   4.1/16 GB   3%  41°C   qwen3-embedding:0.6b 📌 · parakeet 📌
+ RAM           ██████░░░░░░░░░░  38/128 GB   ctx checkpoints 1.4 GB
+
+ MODEL                 PRIO     STATE    QUEUE  WAIT   REUSE  TOK/S  EXPIRES
+ gemma4:26b            chat     running  1      0.2s   88%    61     29m
+ qwen3-embedding:0.6b  batch    pinned   0      -      -      -      never
+ gemma4:e4b-it-qat     helper   idle     0      -      91%    165    4m
+
+ last 5 min: 42 req · 0 failed · 2 loads (6.1 s) · 0 evictions
+ l load  u unload  p pin  e edit  d delete  ↵ details  / filter  ? help
+```
+
+1. **Overview**: per GPU, memory used and by whom, utilisation and temperature
+   (NVML); RAM and checkpoint memory; loaded models with state (loading,
+   running, idle, draining, pinned), queue length and oldest wait, cache reuse,
+   tokens per second, time to unload; counters for the last 5 minutes
+   (requests, failures, loads and their time, evictions).
+2. **Models**: everything in the store, with size, kind, capabilities and
+   effective settings (device, context, slots, keep_alive, priority, pin),
+   marking values that differ from the defaults. Actions: pull (progress
+   bar), delete (asks first; refused while loaded), load, unload, pin, edit
+   settings.
+3. **Requests**: a live list of recent requests: time, client, model,
+   priority, prompt tokens and how many were reused, time to first token,
+   tokens per second, result. Filter by model or client. The quickest way to
+   see whether a client breaks the prompt cache.
+4. **Config**: priority classes and the rules that put requests in them,
+   pins, defaults per kind, scheduler knobs (minimum residency, idle
+   timeout). Edits are checked before they apply.
+5. **Logs**: tail of the server log and of one engine's log, with the engine
+   picked from the model list.
+
+**Priorities need to know who is asking.** A request's class comes from the
+first rule that matches, in this order:
+1. a header `X-Sallm-Priority: interactive|helper|batch` (sallm can send it;
+   most clients cannot);
+2. a rule on the client: header `X-Sallm-Client`, source address, or user
+   agent (e.g. litellm vs Open WebUI);
+3. a rule on the model (e.g. the embedding model is `batch` unless the request
+   says otherwise);
+4. a default (`interactive`).
+Speech has its own class above all of these (§4 rule 2).
+
+**How a change takes effect**
+- Applied at once: priorities and rules, pins, keep_alive, scheduler knobs.
+- Applied on the next load: device, context, slots, extra engine flags. The
+  UI shows "pending restart" on the model and offers to reload it now
+  (drain, then restart; refused while busy unless forced).
+- Saved to the config YAML, keeping comments and order (ruamel.yaml), with a
+  backup of the previous file. Hand edits still work: `config reload` (or
+  SIGHUP) reads the file again, and the UI shows what changed.
+
+**Not in scope**: a web UI, user accounts, editing chat templates, charts
+over days (that is what the Prometheus metrics in M5 are for).
+
+**Tests**: admin API with the fake engine (state, actions, refusals);
+config round trip keeps comments; screens driven headless with Textual's
+test pilot against a fake server.
+
+## 8. Milestones
 
 Each milestone ends with something measurable against the baseline from M0.
 
 **M0 — Baseline (no new code)** — done 2026-12-12, except the numbers below
-- [x] Verify the sallm prompt-cache changes: measured, see §8.1.
+- [x] Verify the sallm prompt-cache changes: measured, see §9.1.
 - [x] Tune Ollama with `deploy/ollama-m0-tuning.conf` (flash attention, KV
   `q8_0`, 2 slots, 30 min keep-alive). Installed and benchmarked; results in
-  §8.1.
+  §9.1.
   - [x] **Context length: reinstalled with 32k** (active 2026-12-12 14:52).
     Verified: gemma4:26b + qwen3-embedding stay 100% on GPU together;
     loading gemma4:e4b still evicts both (Ollama's estimate, not real use).
@@ -253,7 +338,7 @@ embeddings working (done, below).
   `pull` from registry.ollama.ai (resumable, digest-checked), one
   `llama-server` process per model, load on demand, `keep_alive` unload,
   `/api/{version,tags,show,ps,embed,embeddings,pull,delete}` and
-  `/v1/{models,embeddings}`. Chat endpoints answer 501. CLI: `serve`, `pull`,
+  `/v1/{models,embeddings}`. CLI: `serve`, `pull`,
   `list`, `rm`, `ps`.
 - Engine: Ollama's own `llama-server` build
   (`/usr/local/lib/ollama/llama-server`), which needs
@@ -274,6 +359,47 @@ embeddings working (done, below).
   (pawn's chunks are 512 tokens, so 2–4k would do); pawn's own RAG embedder
   (sentence-transformers on CPU) not moved.
 
+**M1 progress (2026-12-12): chat works end to end.**
+- `/api/chat`, `/api/generate` (incl. `raw`), `/v1/chat/completions`,
+  `/v1/completions`; streaming, tools, thinking (`think` bool or level,
+  OpenRouter-style `reasoning`, `reasoning_effort`), images, `format` (json
+  or schema), Modelfile params as defaults, Modelfile SYSTEM, empty request
+  = load/unload. llama-server renders the model's own Jinja template and
+  parses tool calls and reasoning; `chat.py` only maps fields.
+- Replies carry an extra `prompt_cache_count` (tokens reused from the KV
+  cache), so reuse is visible without logs. `bench/cache_bench.py --url`
+  now targets any server.
+- Chat launch defaults, measured with the M0 benchmark (gemma4:e4b, 20
+  turns, sallm's cache-friendly layout):
+
+  | setting | reuse | prompt time | wall |
+  |---|---|---|---|
+  | tuned Ollama (M0) | 86.6% | 1.16 s | 20.9 s |
+  | sallm-server, split over both GPUs | 75.6% | 3.53 s | 22.2 s |
+  | + one GPU (CUDA0) | 75.4% | 1.17 s | 13.1 s |
+  | + checkpoint every request (default now) | 86.8% | 0.95 s | 16.1 s* |
+  | one GPU, separate slots instead | 86.2% | 0.82 s | 13.1 s |
+
+  *Longer answers in that run (2,431 vs 1,909 tokens), same 165 tok/s.
+  Splitting crossed GPU1's x4 link. Sliding-window models (gemma) reuse the
+  cache only up to a checkpoint, and llama-server spaces them 8,192 tokens
+  apart by default; `--checkpoint-min-step 0 --ctx-checkpoints 8` fixes it
+  for ~0.2 GB host RAM each. Separate slots did as well but cost +0.4 GB
+  VRAM and +1.4 GB RAM, so slots share one 32k pool (`--kv-unified`).
+- Verified live: pawn's litellm paths (`openai/` with sallm's `reasoning`
+  options, `ollama_chat/`, `ollama/`), tool calls, thinking split out,
+  vision (projector from the Ollama manifest loads), JSON schema, client
+  disconnect cancels generation, two requests run on two slots. Tests: 73
+  unit, 5 live.
+- First load of a model ever: 10–20 s (one-time GPU warm-up); later loads
+  ~1–5 s.
+- Gaps: `num_ctx` is ignored (context is per-model config, not per
+  request); qwen3.5's `draft` layer (speculative decoding) is not used yet;
+  two parallel requests reached ~125 tok/s total vs 165 for one, which is
+  worth a look in M3; `/api/generate` returns no `context` tokens.
+- Left for M1 exit: cut-over (stop Ollama, serve on 11434 as a systemd user
+  or system service), then pawn runs on it for a day.
+
 **M1 — Proxy with one engine**
 - Install `llama-server` (CUDA build for sm_120; no CUDA toolkit is installed
   yet, so use a prebuilt release or a container).
@@ -283,11 +409,20 @@ embeddings working (done, below).
 - Exit: pawn runs against sallm-server for a full day with nothing else
   changed.
 
+**UI-1 (with the cut-over, before M2)**: admin API on the Unix socket;
+`sallm-server top` with Overview, Models and Logs; subcommands `load`,
+`unload`, `set`, `config show|reload`; edits saved to the YAML. Exit: a
+model can be pulled, configured, loaded and deleted without opening the
+config file, and the Overview matches `nvidia-smi`.
+
 **M2 — Scheduler**
 - Queues, priorities, pins, eviction, placement, memory estimator; simulator
   and replay of the Ollama logs.
 - Exit: in the replay, fewer loads than Ollama's 85 / 2 days, and no requests
   failing for lack of memory.
+- UI-2: queues, priority classes and rules, pins and evictions in the UI
+  (Overview queue columns, Requests screen, Config screen, `pin`,
+  `priority`).
 
 **M3 — Context and KV**
 - Several slots, session affinity, checkpoint cap, KV parking in RAM,
@@ -300,18 +435,21 @@ embeddings working (done, below).
 - STT and TTS workers, OpenAI audio endpoints, parakeet switched to them.
 - Exit: one scheduler sees all GPU memory; parakeet no longer loads models
   itself.
+- UI-3: speech workers in the Overview and Models screens.
 
 **M5 — Pull and polish**
-- `pull` from Ollama registry and hf.co, speech manifests, CLI
-  (`pull`, `list`, `ps`, `rm`, `show`), systemd unit, Prometheus dashboard.
+- `pull` from hf.co, speech manifests, `show` subcommand, systemd unit,
+  Prometheus metrics and dashboard for history (the terminal UI shows only
+  the present). Ollama-registry `pull`, `list`, `ps`, `rm` are already done
+  (M1).
 
 **Later, only if the numbers ask for it**: vLLM engine for safetensors models
 with high concurrency; MoE expert offload with ik_llama.cpp for
 `qwen4:35b-a3b`.
 
-## 8. Testing
+## 9. Testing
 
-### 8.1 sallm prompt-cache changes (done and measured 2026-12-12)
+### 9.1 sallm prompt-cache changes (done and measured 2026-12-12)
 
 **Result** — `bench/cache_bench.py`, 20 turns, `gemma4:e4b-it-qat`, default
 Ollama, goal and memory changing every turn, a controller call before each
@@ -390,7 +528,7 @@ Changes in `~/projects/sallm-agent` (uncommitted):
 - `estimate_tokens` (4 characters/token) undercounts Italian and code;
   use the server's tokenizer endpoint once sallm-server reports it.
 
-### 8.2 Server tests
+### 9.2 Server tests
 
 - **Unit**: memory estimator against measured VRAM per model; scheduler rules
   as pure functions; registry parsing of real Ollama manifests.
@@ -404,7 +542,7 @@ Changes in `~/projects/sallm-agent` (uncommitted):
 - **Failure**: kill an engine mid-stream; fill VRAM from outside (another
   process); pull interrupted half-way.
 
-## 9. Risks and open questions
+## 10. Risks and open questions
 
 - Do all Ollama-pulled models run on upstream llama.cpp with identical
   templates? (M1 answers it.)

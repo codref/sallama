@@ -8,7 +8,7 @@ import struct
 from pathlib import Path
 
 from sallm_server.names import ModelName
-from sallm_server.store import MT_CONFIG, MT_MANIFEST, MT_MODEL, MT_PARAMS, MT_TEMPLATE, Store
+from sallm_server.store import MT_CONFIG, MT_MANIFEST, MT_MODEL, MT_PARAMS, MT_SYSTEM, MT_TEMPLATE, Store
 
 
 def _s(text: str) -> bytes:
@@ -57,15 +57,22 @@ def manifest_bytes(store: Store, layers: list[tuple[str, bytes]], config: dict) 
     return json.dumps(manifest).encode()
 
 
-def add_model(store: Store, name: str, *, embedding: bool = True, ctx: int = 32768) -> None:
+def add_model(
+    store: Store, name: str, *, embedding: bool = True, ctx: int = 32768,
+    chat_template: str | None = None, system: str | None = None,
+) -> None:
     meta = {"general.architecture": "qwen3", "qwen3.context_length": ctx, "qwen3.embedding_length": 1024}
     if embedding:
         meta["qwen3.pooling_type"] = 3
+    if chat_template:
+        meta["tokenizer.chat_template"] = chat_template
     layers = [
         (MT_MODEL, make_gguf(meta)),
         (MT_TEMPLATE, b"{{ .Prompt }}"),
         (MT_PARAMS, json.dumps({"stop": ["<|im_end|>"], "temperature": 0.6}).encode()),
     ]
+    if system:
+        layers.append((MT_SYSTEM, system.encode()))
     config = {"model_format": "gguf", "model_family": "qwen3", "model_type": "595.78M", "file_type": "Q8_0"}
     store.write_manifest(ModelName.parse(name), manifest_bytes(store, layers, config))
 

@@ -1,7 +1,7 @@
 """Against real llama-server and GPU. Run with: uv run pytest -m live
 
-Needs qwen3-embedding:0.6b in the default store (``sallm-server pull
-qwen3-embedding:0.6b``).
+Needs qwen3-embedding:0.6b and qwen3.5:0.8b in the default store
+(``sallm-server pull <name>``); tests for a missing model are skipped.
 """
 
 from __future__ import annotations
@@ -18,19 +18,25 @@ from sallm_server.store import ModelNotFound, Store
 pytestmark = pytest.mark.live
 
 MODEL = "qwen3-embedding:0.6b"
+CHAT = "qwen3.5:0.8b"
 # Ollama's vector for "hello world" (first values), recorded 2026-12-12.
 OLLAMA_HELLO = [-0.015657715, 0.017408758, -0.011829868]
 
 
 @pytest.fixture(scope="module")
 def client():
-    settings = load_settings()
-    try:
-        Store(settings.models_dir).get(MODEL)
-    except ModelNotFound:
-        pytest.skip(f"{MODEL} not pulled")
-    with TestClient(create_app(settings)) as c:
+    with TestClient(create_app(load_settings())) as c:
         yield c
+
+
+@pytest.fixture(autouse=True)
+def _needs(request):
+    store = Store(load_settings().models_dir)
+    for name in (MODEL, CHAT) if "chat" in request.node.name else (MODEL,):
+        try:
+            store.get(name)
+        except ModelNotFound:
+            pytest.skip(f"{name} not pulled")
 
 
 def test_embedding_matches_ollama(client):
@@ -49,3 +55,32 @@ def test_long_input_is_truncated(client):
     assert r.json()["prompt_eval_count"] <= 8192
     r = client.post("/api/embed", json={"model": MODEL, "input": long, "truncate": False})
     assert r.status_code == 400
+
+
+def test_chat_answers_and_reuses_cache(client):
+    msgs = [{"role": "system", "content": "You answer in one word. " * 40},
+            {"role": "user", "content": "Capital of Italy?"}]
+    body = {"model": CHAT, "stream": False, "think": False, "messages": msgs, "options": {"temperature": 0}}
+    first = client.post("/api/chat", json=body).json()
+    assert "rom" in first["message"]["content"].lower()
+    second = client.post("/api/chat", json=body).json()
+    assert second["prompt_cache_count"] >= second["prompt_eval_count"] - 8
+
+
+def test_chat_tool_call(client):
+    tools = [{"type": "function", "function": {
+        "name": "get_weather", "description": "Weather for a city",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}]
+    r = client.post("/api/chat", json={
+        "model": CHAT, "stream": False, "think": False, "tools": tools, "options": {"temperature": 0},
+        "messages": [{"role": "user", "content": "What is the weather in Turin? Use the tool."}],
+    }).json()
+    call = r["message"]["tool_calls"][0]["function"]
+    assert call["name"] == "get_weather" and "turin" in call["arguments"]["city"].lower()
+
+
+def test_chat_stream_lines(client):
+    r = client.post("/api/chat", json={"model": CHAT, "think": False,
+                                       "messages": [{"role": "user", "content": "Count from 1 to 5."}]})
+    lines = [line for line in r.text.splitlines() if line]
+    assert len(lines) > 3 and '"done": true' in lines[-1]

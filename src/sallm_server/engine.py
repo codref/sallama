@@ -7,9 +7,12 @@ all of its GPU memory back, and a crash takes down one model, not the server.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import json
 import os
 import socket
 import time
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -24,6 +27,26 @@ class EngineError(RuntimeError):
 
 class InputTooLong(EngineError):
     pass
+
+
+class UpstreamError(EngineError):
+    """llama-server answered a request with an error status."""
+
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+def _error_message(text: str) -> str:
+    try:
+        body = json.loads(text)
+    except json.JSONDecodeError:
+        return text.strip()
+    err = body.get("error", body) if isinstance(body, dict) else body
+    if isinstance(err, dict):
+        return str(err.get("message") or err)
+    return str(err)
 
 
 @dataclass
@@ -41,6 +64,10 @@ class ModelSpec:
 
     @property
     def ctx_per_slot(self) -> int:
+        """Longest single request. Chat slots share one KV pool (--kv-unified),
+        so any one request may use the whole context."""
+        if self.kind != "embedding":
+            return self.ctx_size
         return max(1, self.ctx_size // max(1, self.parallel))
 
 
@@ -88,6 +115,10 @@ def build_argv(spec: ModelSpec, binary: str, port: int) -> list[str]:
             "--batch-size", str(spec.ctx_per_slot),
             "--ubatch-size", str(spec.ctx_per_slot),
         ]
+    else:
+        # Slots share one KV pool: one long conversation can use all of it,
+        # and a second, short request (a helper call) still fits beside it.
+        argv += ["--kv-unified", "--jinja"]
     if spec.projector:
         argv += ["--mmproj", str(spec.projector)]
     return argv + list(spec.extra_args)
@@ -195,3 +226,21 @@ class LlamaServer:
         data = sorted(body["data"], key=lambda d: d["index"])
         usage = body.get("usage") or {}
         return [d["embedding"] for d in data], int(usage.get("prompt_tokens", 0))
+
+    async def request(self, path: str, body: dict) -> dict:
+        resp = await self._client.post(path, json=body)
+        if resp.status_code >= 400:
+            raise UpstreamError(resp.status_code, _error_message(resp.text))
+        return resp.json()
+
+    @contextlib.asynccontextmanager
+    async def stream(self, path: str, body: dict) -> AsyncIterator[httpx.Response]:
+        """Open a streamed request; an error status raises here, before any
+        byte reaches the client. Leaving the block closes the connection,
+        which makes llama-server stop generating.
+        """
+        async with self._client.stream("POST", path, json=body) as resp:
+            if resp.status_code >= 400:
+                text = (await resp.aread()).decode(errors="replace")
+                raise UpstreamError(resp.status_code, _error_message(text))
+            yield resp

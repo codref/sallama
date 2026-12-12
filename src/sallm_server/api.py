@@ -1,7 +1,7 @@
 """HTTP API: Ollama-compatible (/api/*) and OpenAI-compatible (/v1/*).
 
-M1 scope: model listing, show, pull, delete, ps and embeddings. Chat and
-generate answer 501 until the chat engine lands.
+Models run in llama-server, which speaks OpenAI's API: /v1 requests pass
+through almost unchanged, Ollama's chat and generate are translated (chat.py).
 """
 
 from __future__ import annotations
@@ -17,9 +17,9 @@ from datetime import datetime, timezone
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 
-from . import __version__, gguf
+from . import __version__, chat, gguf
 from .config import Settings, load_settings
-from .engine import EngineError, InputTooLong
+from .engine import EngineError, InputTooLong, UpstreamError
 from .gpu import vram_by_pid
 from .manager import ModelManager
 from .names import ModelName
@@ -82,6 +82,103 @@ async def embed(
         "total_duration": int((time.monotonic() - started) * 1e9),
         "load_duration": int(load_s * 1e9),
     }
+
+
+# ── chat core ────────────────────────────────────────────────────────────────
+
+def _chat_model(manager: ModelManager, name: str) -> Model:
+    model = manager.store.get(name)
+    if manager.kind(model) == "embedding":
+        raise APIError(400, f'"{model.name}" does not support chat')
+    return model
+
+
+def _with_system(store: Store, model: Model, messages: list) -> list:
+    """Add the model's own SYSTEM (from its Modelfile) if the request has none."""
+    system = store.text_layer(model, MT_SYSTEM)
+    if system and not any(m.get("role") == "system" for m in messages):
+        return [{"role": "system", "content": system}, *messages]
+    return messages
+
+
+async def _open_stream(manager: ModelManager, name: str, keep_alive, path: str, body: dict):
+    """Load the model and open a streamed request to it.
+
+    Returns (exit stack, response, load seconds). Load and request errors
+    raise here, so they become a proper HTTP error; the caller closes the
+    stack when the stream ends, which also releases the model.
+    """
+    stack = contextlib.AsyncExitStack()
+    requested_at = time.time()
+    try:
+        loaded = await stack.enter_async_context(manager.use(name, keep_alive))
+        engine = loaded.engine
+        load_s = engine.load_seconds if engine.loaded_at >= requested_at else 0.0
+        resp = await stack.enter_async_context(engine.stream(path, body))
+    except BaseException:
+        await stack.aclose()
+        raise
+    return stack, resp, load_s
+
+
+async def _load_only(manager: ModelManager, name: str, keep_alive) -> tuple[float, str]:
+    """Ollama loads (or, with keep_alive 0, unloads) on an empty request."""
+    requested_at = time.time()
+    async with manager.use(name, keep_alive) as loaded:
+        engine = loaded.engine
+        load_s = engine.load_seconds if engine.loaded_at >= requested_at else 0.0
+        reason = "unload" if loaded.keep_alive == 0 else "load"
+    return load_s, reason
+
+
+def _ollama_upstream(store: Store, model: Model, body: dict, messages: list) -> dict:
+    """An Ollama chat-style body as a streamed llama-server chat request."""
+    up = {
+        "model": model.name.display,
+        "messages": chat.openai_messages(_with_system(store, model, messages)),
+        "stream": True,
+        "stream_options": {"include_usage": True},
+        **chat.sampling_fields(body.get("options"), store.params(model)),
+    }
+    if body.get("tools"):
+        up["tools"] = body["tools"]
+    fmt = chat.response_format(body.get("format"))
+    if fmt:
+        up["response_format"] = fmt
+    kwargs = chat.think_kwargs(body.get("think"))
+    if kwargs:
+        up["chat_template_kwargs"] = kwargs
+    return up
+
+
+async def ollama_reply(
+    manager: ModelManager, name: str, path: str, up: dict, *, stream: bool, generate: bool, keep_alive
+):
+    """Run a streamed upstream request; answer in Ollama's format."""
+    stack, resp, load_s = await _open_stream(manager, name, keep_alive, path, up)
+    conv = chat.OllamaStream(name, generate=generate, load_seconds=load_s)
+
+    if not stream:
+        try:
+            async for event in chat.sse_events(resp.aiter_lines()):
+                conv.feed(event)
+        finally:
+            await stack.aclose()
+        return JSONResponse(conv.whole())
+
+    async def lines():
+        try:
+            async for event in chat.sse_events(resp.aiter_lines()):
+                for out in conv.feed(event):
+                    yield json.dumps(out) + "\n"
+            for out in conv.finish():
+                yield json.dumps(out) + "\n"
+        except Exception as exc:  # headers are gone: report in the stream
+            yield json.dumps({"error": str(exc)}) + "\n"
+        finally:
+            await stack.aclose()
+
+    return StreamingResponse(lines(), media_type="application/x-ndjson")
 
 
 # ── helpers ──────────────────────────────────────────────────────────────────
@@ -194,6 +291,13 @@ def create_app(
             return openai_error(400, str(exc))
         return ollama_error(400, str(exc))
 
+    @app.exception_handler(UpstreamError)
+    async def _upstream_error(request: Request, exc: UpstreamError):
+        status = exc.status if 400 <= exc.status < 500 else 500
+        if request.url.path.startswith("/v1/"):
+            return openai_error(status, exc.message)
+        return ollama_error(status, exc.message)
+
     @app.exception_handler(EngineError)
     async def _engine_error(request: Request, exc: EngineError):
         if request.url.path.startswith("/v1/"):
@@ -223,8 +327,14 @@ def create_app(
         kind = manager.kind(model)
         params = store.params(model)
         caps = ["embedding"] if kind == "embedding" else ["completion"]
-        if store.projector_path(model):
-            caps.append("vision")
+        if kind != "embedding":
+            template = str(meta.get("tokenizer.chat_template") or "")
+            if "tools" in template:
+                caps.append("tools")
+            if "enable_thinking" in template or "reasoning_content" in template:
+                caps.append("thinking")
+            if store.projector_path(model):
+                caps.append("vision")
         return {
             "license": store.text_layer(model, MT_LICENSE),
             "modelfile": f"# Modelfile generated by sallm-server\nFROM {store.weights_path(model)}\n",
@@ -311,9 +421,62 @@ def create_app(
         return {}
 
     @app.post("/api/chat")
+    async def api_chat(request: Request):
+        body = await _json(request)
+        name = _name_from(body)
+        model = _chat_model(manager, name)
+        keep_alive = body.get("keep_alive")
+        messages = body.get("messages") or []
+        if not isinstance(messages, list):
+            raise APIError(400, "messages must be a list")
+        if not messages:
+            load_s, reason = await _load_only(manager, name, keep_alive)
+            return {
+                "model": name, "created_at": chat.now_iso(),
+                "message": {"role": "assistant", "content": ""},
+                "done_reason": reason, "done": True, "load_duration": int(load_s * 1e9),
+            }
+        up = _ollama_upstream(store, model, body, messages)
+        return await ollama_reply(
+            manager, name, "/v1/chat/completions", up,
+            stream=body.get("stream", True) is not False, generate=False, keep_alive=keep_alive,
+        )
+
     @app.post("/api/generate")
-    async def not_yet():
-        raise APIError(501, "chat and generate are not implemented in sallm-server yet (M1: embeddings only)")
+    async def api_generate(request: Request):
+        body = await _json(request)
+        name = _name_from(body)
+        model = _chat_model(manager, name)
+        keep_alive = body.get("keep_alive")
+        prompt = body.get("prompt") or ""
+        images = body.get("images") or []
+        if body.get("suffix"):
+            raise APIError(400, "suffix (fill-in-the-middle) is not supported")
+        if not prompt and not images:
+            load_s, reason = await _load_only(manager, name, keep_alive)
+            return {
+                "model": name, "created_at": chat.now_iso(), "response": "",
+                "done": True, "done_reason": reason, "load_duration": int(load_s * 1e9),
+            }
+        stream = body.get("stream", True) is not False
+        if body.get("raw"):
+            # Prompt already formatted by the caller: no chat template.
+            up = {
+                "model": name, "prompt": prompt, "stream": True,
+                "stream_options": {"include_usage": True},
+                **chat.sampling_fields(body.get("options"), store.params(model)),
+            }
+            return await ollama_reply(
+                manager, name, "/v1/completions", up, stream=stream, generate=True, keep_alive=keep_alive,
+            )
+        messages = []
+        if body.get("system"):
+            messages.append({"role": "system", "content": body["system"]})
+        messages.append({"role": "user", "content": prompt, "images": images})
+        up = _ollama_upstream(store, model, body, messages)
+        return await ollama_reply(
+            manager, name, "/v1/chat/completions", up, stream=stream, generate=True, keep_alive=keep_alive,
+        )
 
     # ── OpenAI API ───────────────────────────────────────────────────────
     @app.get("/v1/models")
@@ -349,9 +512,44 @@ def create_app(
             "usage": {"prompt_tokens": result["prompt_eval_count"], "total_tokens": result["prompt_eval_count"]},
         }
 
+    async def v1_passthrough(request: Request, path: str):
+        body = await _json(request)
+        name = _name_from(body)
+        model = _chat_model(manager, name)
+        up = dict(body)
+        keep_alive = up.pop("keep_alive", None)
+        think = chat.openai_think(up)
+        up.pop("think", None)
+        up.pop("reasoning", None)
+        if think is not None:
+            up["chat_template_kwargs"] = {**(up.get("chat_template_kwargs") or {}), **chat.think_kwargs(think)}
+        if path == "/v1/chat/completions":
+            up["messages"] = _with_system(store, model, list(up.get("messages") or []))
+        for key, value in chat.sampling_fields(None, store.params(model)).items():
+            up.setdefault(key, value)  # Modelfile parameters are defaults only
+        up["model"] = name
+
+        if not up.get("stream"):
+            async with manager.use(name, keep_alive) as loaded:
+                return JSONResponse(await loaded.engine.request(path, up))
+
+        stack, resp, _ = await _open_stream(manager, name, keep_alive, path, up)
+
+        async def passthrough():
+            try:
+                async for chunk in resp.aiter_raw():
+                    yield chunk
+            finally:
+                await stack.aclose()
+
+        return StreamingResponse(passthrough(), media_type="text/event-stream")
+
     @app.post("/v1/chat/completions")
+    async def v1_chat(request: Request):
+        return await v1_passthrough(request, "/v1/chat/completions")
+
     @app.post("/v1/completions")
-    async def v1_not_yet():
-        raise APIError(501, "chat completions are not implemented in sallm-server yet (M1: embeddings only)")
+    async def v1_completions(request: Request):
+        return await v1_passthrough(request, "/v1/completions")
 
     return app
