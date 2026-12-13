@@ -377,7 +377,7 @@ class SallamaTop(App):
             return
         up = duration(st["now"] - st["started_at"])
         config = st["config_path"].replace(str(Path.home()), "~", 1)
-        line = Text.assemble(("♟ ", T.NEON), ("// ", f"bold {T.HOT}"), ("S A L L M · S E R V E R", f"bold {T.NEON}"),
+        line = Text.assemble(("♟ ", T.NEON), ("// ", f"bold {T.HOT}"), ("S A L L A M A", f"bold {T.NEON}"),
                              "   ", (f"v{st['version']}", T.TEXT), sep(), ("UP ", T.MUTED), (up, T.TEXT), sep(),
                              (st["listen"], T.TEXT), sep(), ("CONFIG ", T.MUTED), (config, T.TEXT))
         line.no_wrap, line.overflow = True, "ellipsis"
