@@ -6,8 +6,10 @@ unloading models based on what is waiting in the queues.
 
 Status: M0 done; M1 built (2026-12-12) — its exit test, a day of pawn on
 sallm-server, is running; UI-1 built; M2 and UI-2 built and deployed (system
-service), both M2 exit checks pass. M3 started: session affinity and
-per-slot parking built (not deployed). See §8.
+service), both M2 exit checks pass. M3 in progress: session affinity and
+per-slot parking deployed; window reporting built (not deployed);
+30-turn baseline taken.
+See §8.
 
 ---
 
@@ -626,8 +628,7 @@ config file, and the Overview matches `nvidia-smi`.
   `/admin/requests?q=`; `pin` and `priority` via `/admin/set`. CLI: `pin`,
   `unpin`, `priority [add|rm|set]`, `scheduler [KEY VALUE]`.
 
-**M3 progress (2026-12-12): session affinity and per-slot parking built
-(not deployed).**
+**M3 progress (2026-12-12): session affinity and per-slot parking.**
 - Found first (CPU probe, our engine build): with `--kv-unified`,
   llama-server's `--cache-idle-slots` (on by default) moves every *idle*
   slot into its in-process RAM cache (`--cache-ram`, 8 GB) and clears it as
@@ -664,10 +665,75 @@ config file, and the Overview matches `nvidia-smi`.
   prompts, two conversations alternating): with 1 slot every return turn
   restored its parked cache and reused 922/926 tokens; with 2 slots each
   stayed in its slot, nothing parked. Unit tests: 120 (10 new).
-- Not done yet in M3: checkpoint cap, `cached_tokens` / window reporting on
-  `/v1`, sallm reading the window size and sending `X-Session-Id`, the
-  30-turn pawn exit test. Deploying needs a service restart (chat engines
-  restart with `--cache-ram 0`).
+- Deployed 2026-12-12 (service restarted, smoke test passed).
+- Reporting: `/v1` already carried `usage.prompt_tokens_details.cached_tokens`
+  (from llama-server, streamed and not) and `/api/chat` `prompt_cache_count`.
+  Added (not deployed yet): `X-Context-Window` header on chat/generate/`/v1` replies, and in
+  `/api/show` a `context_window` field plus `num_ctx` in `parameters` (the
+  window as served; `model_info` keeps the trained length). pawn and sallm do
+  not read it yet: pawn's `large.yaml` hard-codes a 32k budget.
+- **30-turn baseline (2026-12-12, live, gemma4:26b, `bench/cache_bench.py`
+  with pawn's large.yaml budgets 22,528 / 11,000, controller call before
+  every answer, results `bench/results/sallm-server_m3_26b_30t.json`):**
+  - Prompt time is flat: 192 ms average on turns 2–10, 208 ms on the last
+    10, while the prompt grows from 1.8k to 8.7k tokens. Overall reuse 91.1%.
+  - Per turn reuse ≥ 90% from turn 13 on; turns 2–12 are at 80–90%.
+  - Not a server miss: every turn recomputes the same ~400 tokens, i.e. the
+    previous answer (its gen tokens, 44–300) + ~180. sallm puts the goal and
+    retrieved memories after the history, so the new prompt diverges where
+    last turn's tail began: last question, last answer, new tail and new
+    question are recomputed. Constant in tokens, so falling in %: < 90% only
+    while the prompt is under ~4k tokens. Keeping each turn's tail in the
+    history would reuse the answer too, at the cost of a longer history.
+  - Affinity worked: controller and conversation each kept a slot; 1 park
+    (a leftover session from before the run), 0 restores. History was not
+    trimmed (8.7k < 11k), so dropping old messages is still untested.
+  - Read on the exit test: "≥ 90% per turn" fails on short prompts by
+    construction; "flat time to first token" passes. Suggest judging by
+    recomputed tokens per turn (≈ last answer + new input) on real pawn
+    prompts, which start larger (skills, tools).
+- **Checkpoint cap (2026-12-12):** chat engines already ran with
+  `--ctx-checkpoints 8 --checkpoint-min-step 0` (since M1). Each gemma4:26b
+  checkpoint is 106 MB, and they go into every parked cache: M2's 914 MB file
+  for 12k tokens was mostly checkpoints. Same 30-turn bench per cap, each
+  with its own `X-Session-Id`, then unloaded to measure the parked file:
+
+  | cap | reuse | prompt ms, turns 2–10 → last 10 | parked (≈9k tok) | unload + park |
+  |---|---|---|---|---|
+  | 8 | 91.1% | 192 → 208 | 1.10 GB | 0.57 s |
+  | 4 | 90.9% | 191 → 214 | 0.66 GB | 0.44 s |
+  | 2 | 60.9% | 314 → 763 | 0.43 GB | 0.38 s |
+
+  Default now 4 (not deployed): same reuse, 40% smaller parked caches
+  (~24 conversations in the 16 GB budget instead of ~14). 2 breaks: each
+  request makes 2 checkpoints, so the one the next turn needs is gone; 4
+  keeps two requests' worth, which is thin if a client interleaves more
+  requests in one session (per-model `extra_args` can raise it). Changing
+  it changes the fingerprint: chat caches parked under 8 are discarded once,
+  and memory is measured again on the first load.
+- **sallm side (2026-12-12, sallm-agent branch `server-session-window`, not
+  committed):** `sallm/server.py`.
+  - `X-Session-Id: <session_id>` on the main ReAct calls only (added in
+    `react_kwargs`); controller, extraction and HyDE calls send none, so the
+    server keys them by their prompt and they share a slot of their own
+    instead of taking the conversation's. Matters most once history is
+    trimmed: the derived key (system + first user message) changes at every
+    drop, the header does not. litellm forwards the header for `openai/`,
+    `ollama_chat/` and `ollama/` (checked with an echo server).
+  - At startup the Agent reads `context_window` from `/api/show` and, if
+    prompt + reply + 2k spare would not fit, shrinks the budgets (reply gives
+    way only once the prompt would get under half; history, retrieval and
+    history step in proportion). Never grows them; plain Ollama has no field,
+    so nothing changes there.
+  - Both only for local or private-network servers (`send_session_id`,
+    `fit_window`: None = auto), so conversation ids never go to OpenRouter
+    and the like. pawn needs no change: it already passes its conversation
+    id as `session_id`.
+  - 199 sallm tests pass (7 new). Live: a sallm conversation's slot showed
+    owner `h:m3-live-check`, second turn 353/375 reused in the same slot.
+    The window fit waits for this server's restart (`/api/show` field).
+- Not done yet in M3: a run long enough to trim history, the real pawn exit
+  test (pawn is on OpenRouter now; needs switching to the local model).
 
 **M2 — Scheduler**
 - Queues, priorities, pins, eviction, placement, memory estimator; simulator

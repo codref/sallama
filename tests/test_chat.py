@@ -358,3 +358,18 @@ def test_draft_layer_is_attached(tmp_path):
     assert argv[argv.index("--spec-draft-n-max") + 1] == "3"
     settings.models["g:26b"] = __import__("sallm_server.config", fromlist=["ModelSettings"]).ModelSettings(draft=False)
     assert "--model-draft" not in build_argv(manager.spec(store.get("g:26b")), "llama-server", 1)
+
+
+def test_context_window_reported(client):
+    show = client.post("/api/show", json={"model": "chat:7b"}).json()
+    assert show["context_window"] == 32768  # served (default 32k), before any load
+    assert "num_ctx 32768" in show["parameters"].splitlines()
+    assert show["model_info"]["qwen3.context_length"] == 32768  # trained length kept
+    msgs = [{"role": "user", "content": "hi"}]
+    for stream in (False, True):
+        r = client.post("/api/chat", json={"model": "chat:7b", "messages": msgs, "stream": stream})
+        assert r.headers["x-context-window"] == "32768"
+        r = client.post("/v1/chat/completions", json={"model": "chat:7b", "messages": msgs, "stream": stream})
+        assert r.headers["x-context-window"] == "32768"
+    emb = client.post("/api/show", json={"model": "emb:1"}).json()
+    assert emb["context_window"] < 32768  # embedding context is split per slot

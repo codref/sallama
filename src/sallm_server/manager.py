@@ -215,6 +215,11 @@ class ModelManager:
         spec.own_slots = kind != "embedding" and self.settings.scheduler.affinity
         return spec
 
+    def context_window(self, model: Model) -> int:
+        """Longest request the model takes as served (loaded, or as it would load)."""
+        loaded = self._loaded.get(model.name.display)
+        return (loaded.spec if loaded is not None else self.spec(model)).ctx_per_slot
+
     def weight_files(self, model: Model) -> list[Path]:
         files = [self.store.weights_path(model)]
         for extra in (self.store.projector_path(model), self.store.draft_path(model)):

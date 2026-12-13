@@ -169,14 +169,18 @@ class Settings:
     #   models too big for one card set device "CUDA0,CUDA1" themselves.
     # - a context checkpoint after every request: sliding-window models
     #   (gemma) can only reuse the cache up to a checkpoint, and the default
-    #   spacing (8192 tokens) cut reuse from 87% to 75%. Capped at 8 per
-    #   slot; they live in host RAM (~0.2 GB each for gemma4:e4b).
+    #   spacing (8192 tokens) cut reuse from 87% to 75%. They live in host
+    #   RAM and go into every parked cache (gemma4:26b: 106 MB each).
+    #   Capped at 4 per slot (M3, 30-turn bench on gemma4:26b): same reuse
+    #   as 8 (90.9% vs 91.1%), parked files 0.66 GB instead of 1.10 GB for
+    #   9k tokens; at 2 reuse fell to 61% (each request makes 2, so the one
+    #   the next turn needs was gone).
     completion_defaults: ModelSettings = field(
         default_factory=lambda: ModelSettings(
             device="CUDA0", ctx_size=32768, parallel=2,
             extra_args=[
                 "--cache-type-k", "q8_0", "--cache-type-v", "q8_0", "--flash-attn", "on",
-                "--checkpoint-min-step", "0", "--ctx-checkpoints", "8",
+                "--checkpoint-min-step", "0", "--ctx-checkpoints", "4",
             ],
         )
     )

@@ -79,6 +79,16 @@ QUESTIONS = [
     "How should I prepare a demo for a client next week?",
     "What should a handover document for a finished project contain?",
     "Summarise what we discussed so far in five bullets.",
+    "How do we onboard a junior developer in the first week?",
+    "What should our incident post-mortem template contain?",
+    "How do I say no to a feature request without losing the client?",
+    "Which parts of our setup should we document first?",
+    "How often should we test restoring from backups?",
+    "Draft an agenda for a quarterly planning meeting.",
+    "What is a fair way to price a small maintenance contract?",
+    "How do we keep dependencies up to date without breaking things?",
+    "Give me a checklist for closing a project with a client.",
+    "Looking back at this conversation, what should I do tomorrow?",
 ]
 
 MEMORIES = [
@@ -103,7 +113,11 @@ CONTROLLER_INSTRUCTION = (
 )
 
 
-def ollama_chat(model: str, messages: list[dict], *, num_predict: int, num_ctx: int) -> dict:
+SESSION: str | None = None  # --session: X-Session-Id for the main calls
+
+
+def ollama_chat(model: str, messages: list[dict], *, num_predict: int, num_ctx: int,
+                session: str | None = None) -> dict:
     body = {
         "model": model,
         "messages": messages,
@@ -114,9 +128,10 @@ def ollama_chat(model: str, messages: list[dict], *, num_predict: int, num_ctx: 
         "keep_alive": "30m",
         "options": {"num_predict": num_predict, "temperature": 0, "seed": 7, "num_ctx": num_ctx},
     }
-    req = urllib.request.Request(
-        f"{SERVER}/api/chat", json.dumps(body).encode(), {"Content-Type": "application/json"}
-    )
+    headers = {"Content-Type": "application/json"}
+    if session:
+        headers["X-Session-Id"] = session
+    req = urllib.request.Request(f"{SERVER}/api/chat", json.dumps(body).encode(), headers)
     with urllib.request.urlopen(req, timeout=900) as resp:
         return json.load(resp)
 
@@ -152,6 +167,11 @@ def main() -> int:
     ap.add_argument("--answer-tokens", type=int, default=300)
     ap.add_argument("--out", default=str(Path(__file__).parent / "results"))
     ap.add_argument("--url", default=OLLAMA, help="server to test (default: Ollama)")
+    # pawn's large.yaml: prompt_budget 22528, recent history 11000.
+    ap.add_argument("--prompt-budget", type=int, default=12000)
+    ap.add_argument("--history-tokens", type=int, default=4000)
+    ap.add_argument("--retrieval-tokens", type=int, default=1200)
+    ap.add_argument("--session", default=None, help="send X-Session-Id on the main calls")
     args = ap.parse_args()
     global SERVER
     SERVER = args.url.rstrip("/")
@@ -159,9 +179,9 @@ def main() -> int:
 
     profile = ModelProfile(
         model=args.model,
-        prompt_budget=12000,
-        recent_history_tokens=4000,
-        retrieval_tokens=1200,
+        prompt_budget=args.prompt_budget,
+        recent_history_tokens=args.history_tokens,
+        retrieval_tokens=args.retrieval_tokens,
     )
     since = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     time.sleep(1)
@@ -196,7 +216,8 @@ def main() -> int:
             hits=hits,
         )
         t0 = time.time()
-        res = ollama_chat(args.model, messages, num_predict=args.answer_tokens, num_ctx=args.num_ctx)
+        res = ollama_chat(args.model, messages, num_predict=args.answer_tokens, num_ctx=args.num_ctx,
+                          session=args.session)
         wall = time.time() - t0
         calls.append(("main", res["prompt_eval_count"]))
         direct_reuse.append(res.get("prompt_cache_count", -1))  # sallm-server only
@@ -249,6 +270,16 @@ def main() -> int:
         "total_wall_s": round(sum(t["wall_s"] for t in turns), 1),
         "log_matched": sum(1 for r in main_reuse if r >= 0),
     }
+    # The M3 exit test: every turn after the first reuses >= 90%, and the
+    # prompt time does not grow with the conversation.
+    later = [t for t in turns[1:] if t.get("reused_pct") is not None]
+    if later:
+        summary["min_reused_pct_after_turn_1"] = min(t["reused_pct"] for t in later)
+        summary["turns_below_90pct"] = [t["turn"] for t in later if t["reused_pct"] < 90]
+        early, late = turns[1:10], turns[-10:]
+        summary["prompt_ms_turns_2_10"] = round(sum(t["prompt_ms"] for t in early) / len(early))
+        summary["prompt_ms_last_10"] = round(sum(t["prompt_ms"] for t in late) / len(late))
+        summary["prompt_tokens_last"] = turns[-1]["prompt_tokens"]
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     (out / f"{args.label}.json").write_text(json.dumps({"summary": summary, "turns": turns}, indent=2))
