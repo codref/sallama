@@ -7,11 +7,11 @@ import time
 import pytest
 from fastapi.testclient import TestClient
 
-from sallm_server import chat
-from sallm_server.api import create_app
-from sallm_server.config import Settings
-from sallm_server.engine import ModelSpec, UpstreamError, build_argv
-from sallm_server.manager import ModelManager
+from sallama import chat
+from sallama.api import create_app
+from sallama.config import Settings
+from sallama.engine import ModelSpec, UpstreamError, build_argv
+from sallama.manager import ModelManager
 
 from helpers import add_model, model_store
 
@@ -339,10 +339,10 @@ def test_other_v1_paths_are_forwarded(client):
 
 
 def test_draft_layer_is_attached(tmp_path):
-    from sallm_server.store import MT_DRAFT
+    from sallama.store import MT_DRAFT
     from helpers import manifest_bytes, make_gguf
-    from sallm_server.names import ModelName
-    from sallm_server.store import MT_MODEL, MT_PARAMS
+    from sallama.names import ModelName
+    from sallama.store import MT_MODEL, MT_PARAMS
 
     settings = Settings(home=tmp_path)
     store = model_store(tmp_path)
@@ -356,7 +356,7 @@ def test_draft_layer_is_attached(tmp_path):
     assert argv[argv.index("--model-draft") + 1] == str(store.draft_path(store.get("g:26b")))
     assert argv[argv.index("--spec-type") + 1] == "draft-mtp"
     assert argv[argv.index("--spec-draft-n-max") + 1] == "3"
-    settings.models["g:26b"] = __import__("sallm_server.config", fromlist=["ModelSettings"]).ModelSettings(draft=False)
+    settings.models["g:26b"] = __import__("sallama.config", fromlist=["ModelSettings"]).ModelSettings(draft=False)
     assert "--model-draft" not in build_argv(manager.spec(store.get("g:26b")), "llama-server", 1)
 
 

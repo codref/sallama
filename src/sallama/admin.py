@@ -54,7 +54,7 @@ def _log_name(model: str) -> str:
 
 
 def create_admin_app(settings: Settings, store: Store, manager: ModelManager) -> FastAPI:
-    app = FastAPI(title="sallm-server admin", version=__version__)
+    app = FastAPI(title="sallama admin", version=__version__)
 
     def error(status: int, message: str) -> JSONResponse:
         return JSONResponse({"error": message}, status_code=status)

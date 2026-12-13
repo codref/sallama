@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import pytest
 
-from sallm_server import gguf
-from sallm_server.names import ModelName
-from sallm_server.store import MT_PARAMS, ModelNotFound
+from sallama import gguf
+from sallama.names import ModelName
+from sallama.store import MT_PARAMS, ModelNotFound
 
 from helpers import add_model, make_gguf, model_store
 

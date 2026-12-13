@@ -1,4 +1,4 @@
-"""PAWN cyberpunk look for ``sallm-server top``.
+"""PAWN cyberpunk look for ``sallama top``.
 
 Values come from pawn-cyberpunk-kde (style/tokens.json, "Black" variant):
 black glass, hairline cyan rules, a little hot pink, glow only on what is live.

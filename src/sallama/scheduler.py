@@ -53,7 +53,7 @@ class Rule:
     """Requests matching every given field get ``priority``. Fields are globs."""
 
     priority: str
-    client: str | None = None  # X-Sallm-Client header
+    client: str | None = None  # X-Sallama-Client header
     addr: str | None = None  # source address
     user_agent: str | None = None
     model: str | None = None
@@ -92,10 +92,10 @@ class RequestInfo:
     """Who sent the request being served (set per HTTP request by the API),
     and what the scheduler made of it."""
 
-    client: str = ""  # X-Sallm-Client
+    client: str = ""  # X-Sallama-Client
     addr: str = ""
     user_agent: str = ""
-    header: str | None = None  # X-Sallm-Priority
+    header: str | None = None  # X-Sallama-Priority
     session_header: str | None = None  # X-Session-Id
     priority: str = ""  # decided by the scheduler
     wait_s: float = 0.0  # queued before running
@@ -113,15 +113,15 @@ class RequestInfo:
         return self.addr
 
 
-current_request: contextvars.ContextVar[RequestInfo | None] = contextvars.ContextVar("sallm_request", default=None)
+current_request: contextvars.ContextVar[RequestInfo | None] = contextvars.ContextVar("sallama_request", default=None)
 
 
 def classify(
     rules: Iterable[Rule], *, header: str | None, client: str = "", addr: str = "", user_agent: str = "",
     model: str = "", model_priority: str | None = None, default: str = "interactive",
 ) -> str:
-    """A request's class: the X-Sallm-Priority header; else the first rule on
-    the client (header X-Sallm-Client, address, user agent); else a rule on the
+    """A request's class: the X-Sallama-Priority header; else the first rule on
+    the client (header X-Sallama-Client, address, user agent); else a rule on the
     model, or the model's own ``priority`` setting; else the default."""
     if header and header.strip().lower() in PRIORITIES:
         return header.strip().lower()

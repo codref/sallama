@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from sallm_server.importer import import_models
-from sallm_server.store import Store
+from sallama.importer import import_models
+from sallama.store import Store
 
 from helpers import add_model, model_store
 

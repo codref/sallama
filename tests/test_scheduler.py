@@ -7,13 +7,13 @@ import time
 import pytest
 from fastapi.testclient import TestClient
 
-from sallm_server import config_edit
-from sallm_server.admin import create_admin_app
-from sallm_server.api import create_app
-from sallm_server.config import load_settings
-from sallm_server.cooldown import Parking, resident_fraction
-from sallm_server.manager import ModelManager
-from sallm_server.scheduler import (
+from sallama import config_edit
+from sallama.admin import create_admin_app
+from sallama.api import create_app
+from sallama.config import load_settings
+from sallama.cooldown import Parking, resident_fraction
+from sallama.manager import ModelManager
+from sallama.scheduler import (
     PriorityGate, Resident, Rule, choose_victims, classify, devices_of, estimate_vram, eviction_score, kv_bytes,
 )
 
@@ -167,7 +167,7 @@ def fake_gpus():
 
 @pytest.fixture
 def sched(tmp_path, monkeypatch):
-    monkeypatch.setattr("sallm_server.admin.gpu_status", fake_gpus)
+    monkeypatch.setattr("sallama.admin.gpu_status", fake_gpus)
     ChatEngine.instances.clear()
     ChatEngine.fail = None
     config = tmp_path / "config.yaml"
@@ -339,9 +339,9 @@ def test_requests_are_classified_and_logged(sched):
     r = admin.post("/admin/priority", json={"action": "add", "rule": {"client": "pawn-mem*", "priority": "batch"}})
     assert r.status_code == 200 and r.json()["rules"] == [{"index": 1, "client": "pawn-mem*", "priority": "batch"}]
     api.post("/api/chat", json={"model": "chat:7b", "messages": [{"role": "user", "content": "x"}]},
-             headers={"X-Sallm-Client": "pawn-memory"})
+             headers={"X-Sallama-Client": "pawn-memory"})
     api.post("/api/chat", json={"model": "chat:7b", "messages": [{"role": "user", "content": "x"}]},
-             headers={"X-Sallm-Priority": "helper"})
+             headers={"X-Sallama-Priority": "helper"})
     reqs = admin.get("/admin/requests").json()["requests"]
     assert [(e["priority"], e["client"]) for e in reqs] == [("batch", "pawn-memory"), ("helper", "testclient")]
     assert [e["client"] for e in admin.get("/admin/requests", params={"q": "pawn"}).json()["requests"]] == [

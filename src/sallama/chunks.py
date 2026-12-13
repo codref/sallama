@@ -6,7 +6,7 @@ input), which gives the exact length the scheduler places by. A long
 transcription is cut near every ``chunk_seconds`` at the middle of a silence
 (ffmpeg ``silencedetect``), so no word is split; the chunks are plain slices
 of the PCM. The results are joined with their timestamps moved by each
-chunk's start. No numpy: sallm-server's environment does not have it.
+chunk's start. No numpy: sallama's environment does not have it.
 """
 
 from __future__ import annotations

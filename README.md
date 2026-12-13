@@ -1,21 +1,86 @@
-# sallm-server
+# sallama
 
-Local model server for this box: owns both GPUs and serves models over an
-Ollama-compatible API (`/api/*`) and an OpenAI-compatible one (`/v1/*`).
-See [PLAN.md](PLAN.md) for the design and milestones.
+A local model server that owns your GPUs: one process that serves LLMs,
+embeddings, speech-to-text, text-to-speech and diarization, and decides
+which model sits on which card, when to load it and when to evict it. It
+speaks Ollama's API (`/api/*`) and OpenAI's (`/v1/*`), so Ollama clients
+work unchanged. The name is sallm + llama (and a nod to Ollama).
 
-Status: embeddings, chat and speech (transcription, text-to-speech,
-diarization, voiceprints) work, with a terminal UI, a scheduler (priorities,
-eviction, pins, parked prompt caches, session affinity) and Prometheus
-metrics. Running it in place of Ollama:
-[deploy/cutover.md](deploy/cutover.md).
+It started as a replacement for Ollama on one workstation (two mixed
+RTX 50-series cards, one user, a handful of background agents and speech
+jobs) where Ollama's one-size-fits-all defaults were costing time and VRAM.
+[PLAN.md](PLAN.md) has the measurements, design and milestones;
+[deploy/cutover.md](deploy/cutover.md) is the switch-over.
+
+Status: embeddings, chat and speech work, with a terminal UI, a scheduler
+(priorities, eviction, pins, parked prompt caches, session affinity) and
+Prometheus metrics. It is built for that one box and its workload, not
+polished as a general product: expect rough edges on other hardware.
+
+## Why not just Ollama?
+
+Ollama is the right default for most people. sallama exists for the case
+where several different clients share a few GPUs and you want control over
+how. What we measured on Ollama here (2 days of logs): 24% of prompts
+recomputed from token zero, 85 model loads (77 of them the embedder,
+reloaded after each idle timeout), one slot per model so a helper call
+overwrote the chat's cache, and speech models fighting it for VRAM until a
+job ran out of memory.
+
+| | Ollama | sallama |
+|---|---|---|
+| API | `/api/*`, `/v1/*` | the same chat, generate, embed, pull, show, tags, ps; plus `/v1/audio/*` and `/metrics` |
+| Engine | llama.cpp, its own runner | llama.cpp `llama-server`, a pinned copy you choose (`engine install\|use`) |
+| Model store | its own registry and blobs | the same layout and registry protocol; `import-ollama` shares blocks on btrfs, no extra disk |
+| Hugging Face GGUF | via Modelfile | `pull hf.co/org/repo:quant` |
+| GPU placement | per model, mostly automatic | scheduler estimates VRAM (measured after the first load), picks cards, splits big models, evicts the model least worth keeping |
+| Contention | first come, first served | request classes `speech` > `interactive` > `helper` > `batch` by header, client rule or model |
+| Prompt cache | one slot, cache lost on unload | slots per model with session affinity; caches parked in RAM on unload and restored on load (99.7% reused in a test) |
+| Keeping models hot | keep-alive timer | keep-alive plus pins, anti-thrash residency and a warm tier |
+| Speech | not included | transcription, TTS, diarization and voiceprints, placed on GPU or CPU by audio length |
+| Speculative decoding | not exposed | on when a draft model ships (gemma4:26b about 1.5x faster) |
+| Observability | logs | Prometheus metrics, a Grafana dashboard, a terminal UI (`sallama top`) |
+| Platforms, polish | macOS, Windows, Linux; mature | Linux and NVIDIA only, one-box tuning, young |
+
+Not implemented: `/api/create`, `/api/copy`, `/api/push` (model building and
+publishing); use Ollama or the Hugging Face tools for those. Outcome so far:
+on the benchmark workload, tuned Ollama reached 86.6% cache reuse and sallama
+86.8% with a faster prompt phase (0.95 s vs 1.16 s); replaying the real
+request log, loads fell from 152 to 46 with the embedder pinned. Details and
+caveats are in [PLAN.md](PLAN.md) §8 and §9.
+
+## How it works
+
+```
+clients (Ollama, OpenAI, curl)       sallama top / CLI
+        │ HTTP :11434                       │ Unix socket (admin)
+┌───────▼───────────────────────────────────▼────────┐
+│ sallama: API, scheduler, VRAM estimator, metrics   │
+└───┬──────────────┬──────────────┬──────────────────┘
+ llama-server ×N  stt/tts workers  diarization workers   (one process each,
+ (GPU0, GPU1,…)   (GPU or CPU)     (GPU or CPU)           loaded on demand)
+```
+
+Each model runs in its own process. The scheduler queues requests by class,
+loads what is needed where there is room, and unloads the cheapest model to
+reload when there is not. Speech models run in workers with the Python of a
+separate environment (torch, NeMo, faster-whisper, kokoro).
+
+## Coming from sallm-server
+
+The project was renamed on 2026-12-13. The command is now `sallama`
+(`sallm-server` stays as an alias for now). A `~/.config/sallm-server` or
+`~/.local/share/sallm-server` folder keeps being used until you move it, and
+the `SALLM_SERVER_*` variables and `X-Sallm-*` headers are still read. New
+names: `SALLAMA_*`, `X-Sallama-*`, metrics prefixed `sallama_`, service
+`sallama` (see [deploy/cutover.md](deploy/cutover.md)).
 
 ## Use
 
 ```bash
 uv sync
-uv run sallm-server pull qwen3-embedding:0.6b
-uv run sallm-server serve --port 11435
+uv run sallama pull qwen3-embedding:0.6b
+uv run sallama serve --port 11435
 ```
 
 ```bash
@@ -38,7 +103,7 @@ has torch, NeMo, faster-whisper and kokoro, and parakeet's `pawn_core` /
 (default GPU1, 10 minutes idle, class `speech`).
 
 ```bash
-uv run sallm-server pull stt/parakeet-tdt-0.6b-v3 tts/kokoro diarize/nemotron-3 voiceprint/titanet-large
+uv run sallama pull stt/parakeet-tdt-0.6b-v3 tts/kokoro diarize/nemotron-3 voiceprint/titanet-large
 curl -s localhost:11435/v1/audio/transcriptions -F file=@talk.mp3 -F model=whisper-1 -F response_format=verbose_json
 curl -s localhost:11435/v1/audio/speech -H 'content-type: application/json' \
   -d '{"model":"tts-1","input":"Hello there","voice":"af_heart"}' -o hello.mp3
@@ -53,14 +118,14 @@ the store name, the Hugging Face id it loads, or `whisper-1` / `tts-1`.
 audio's length and free GPU memory, learned from earlier requests, with the
 CPU as the last resort (`speech.cpu_fallback`). A request that runs out of
 GPU memory is retried on the next placement. A client can choose with a
-`device` field or the `X-Sallm-Device` header (`auto`, `cpu`, `gpu`, `CUDA0`,
+`device` field or the `X-Sallama-Device` header (`auto`, `cpu`, `gpu`, `CUDA0`,
 `CUDA1`); a model's own `device` in the config wins. The reply's
-`X-Sallm-Device` says where it ran. Transcriptions of 10 minutes or more are
+`X-Sallama-Device` says where it ran. Transcriptions of 10 minutes or more are
 cut at silences into 5-minute pieces and run on a worker per GPU with room
 (`speech.split`).
 
 ```bash
-curl -s localhost:11435/v1/audio/diarize -F file=@talk.mp3 -H 'X-Sallm-Device: cpu'
+curl -s localhost:11435/v1/audio/diarize -F file=@talk.mp3 -H 'X-Sallama-Device: cpu'
 ```
 
 **Voice commands:** `stt/faster-whisper-{tiny,base,small,medium}` take
@@ -83,7 +148,7 @@ http://127.0.0.1:3000.
 
 ```bash
 uv sync --extra ui
-uv run sallm-server top
+uv run sallama top
 ```
 
 Overview (GPUs, RAM, loaded models with queue, class, cache reuse and speed;
@@ -93,18 +158,18 @@ client), Config (priority rules, pins, scheduler settings) and Logs. The same
 actions as commands, for scripts:
 
 ```bash
-uv run sallm-server set gemma4:e4b-it-qat ctx_size 16k
-uv run sallm-server reload gemma4:e4b-it-qat
-uv run sallm-server pin qwen3-embedding:0.6b          # always loaded, never evicted
-uv run sallm-server priority add --client pawn-memory batch
-uv run sallm-server priority set --model qwen3-embedding:0.6b batch
-uv run sallm-server scheduler cooldown 1h             # show all: `scheduler`
-uv run sallm-server config
+uv run sallama set gemma4:e4b-it-qat ctx_size 16k
+uv run sallama reload gemma4:e4b-it-qat
+uv run sallama pin qwen3-embedding:0.6b          # always loaded, never evicted
+uv run sallama priority add --client pawn-memory batch
+uv run sallama priority set --model qwen3-embedding:0.6b batch
+uv run sallama scheduler cooldown 1h             # show all: `scheduler`
+uv run sallama config
 ```
 
 **Scheduling.** Each request gets a class: `speech` > `interactive` > `helper`
-> `batch`, from the `X-Sallm-Priority` header, else the first matching rule
-on the client (`X-Sallm-Client` header, address, user agent), else a rule or
+> `batch`, from the `X-Sallama-Priority` header, else the first matching rule
+on the client (`X-Sallama-Client` header, address, user agent), else a rule or
 setting on the model, else `default_priority`. Classes order the wait for a
 slot and for a load. Before loading, the server estimates the model's GPU
 memory (measured after its first load) and unloads the loaded models least
@@ -114,19 +179,19 @@ caches to `/dev/shm` and loading it again restores them, so conversations keep
 their cache (kept 30 min; across server restarts too).
 
 Speculative decoding is on for models that ship a draft model (gemma4:26b:
-~1.5x faster); `sallm-server set <model> draft off` disables it.
+~1.5x faster); `sallama set <model> draft off` disables it.
 
 These talk to the running server over a Unix socket
-(`$XDG_RUNTIME_DIR/sallm-server.sock`), never over the network.
+(`$XDG_RUNTIME_DIR/sallama.sock`), never over the network.
 
-Models you already have in Ollama: `sudo .venv/bin/sallm-server
+Models you already have in Ollama: `sudo .venv/bin/sallama
 import-ollama` (shared blocks on btrfs, no extra disk). The engine is a
-pinned copy of Ollama's llama-server: `sallm-server engine install|list|use`.
+pinned copy of Ollama's llama-server: `sallama engine install|list|use`.
 
-Models live in `~/.local/share/sallm-server/models` (same layout as Ollama's
-store), logs in `~/.local/share/sallm-server/logs`. Settings:
-`~/.config/sallm-server/config.yaml` (or `--config`, `$SALLM_SERVER_CONFIG`);
-see `src/sallm_server/config.py` for every default.
+Models live in `~/.local/share/sallama/models` (same layout as Ollama's
+store), logs in `~/.local/share/sallama/logs`. Settings:
+`~/.config/sallama/config.yaml` (or `--config`, `$SALLAMA_CONFIG`);
+see `src/sallama/config.py` for every default.
 
 ```yaml
 port: 11434

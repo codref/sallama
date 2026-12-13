@@ -13,7 +13,7 @@ import time
 
 from .stats import BUCKETS
 
-PREFIX = "sallm_"
+PREFIX = "sallama_"
 
 
 def _esc(value) -> str:
@@ -143,7 +143,7 @@ def render(manager, gpus: list[dict], ram: dict) -> str:
     w.family("gpu_temperature_celsius", "gauge", "GPU temperature.",
              [({"gpu": g["index"]}, g["temp"]) for g in gpus if g.get("temp") is not None])
     ours = {item.engine.pid for item in manager.running() if item.engine.pid}
-    w.family("gpu_other_memory_bytes", "gauge", "GPU memory used by processes sallm-server did not start.",
+    w.family("gpu_other_memory_bytes", "gauge", "GPU memory used by processes sallama did not start.",
              [({"gpu": g["index"]}, max(0, g["used"] - sum(b for p, b in g.get("pids", {}).items() if p in ours)))
               for g in gpus])
     w.family("ram_total_bytes", "gauge", "Host memory.", [({}, ram.get("total", 0))] if ram else [])

@@ -1,7 +1,7 @@
 """Against real llama-server and GPU. Run with: uv run pytest -m live
 
 Needs qwen3-embedding:0.6b and qwen3.5:0.8b in the default store
-(``sallm-server pull <name>``); tests for a missing model are skipped.
+(``sallama pull <name>``); tests for a missing model are skipped.
 """
 
 from __future__ import annotations
@@ -11,9 +11,9 @@ import math
 import pytest
 from fastapi.testclient import TestClient
 
-from sallm_server.api import create_app
-from sallm_server.config import load_settings
-from sallm_server.store import ModelNotFound, Store
+from sallama.api import create_app
+from sallama.config import load_settings
+from sallama.store import ModelNotFound, Store
 
 pytestmark = pytest.mark.live
 

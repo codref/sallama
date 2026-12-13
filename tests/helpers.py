@@ -7,8 +7,8 @@ import json
 import struct
 from pathlib import Path
 
-from sallm_server.names import ModelName
-from sallm_server.store import MT_CONFIG, MT_MANIFEST, MT_MODEL, MT_PARAMS, MT_SYSTEM, MT_TEMPLATE, Store
+from sallama.names import ModelName
+from sallama.store import MT_CONFIG, MT_MANIFEST, MT_MODEL, MT_PARAMS, MT_SYSTEM, MT_TEMPLATE, Store
 
 
 def _s(text: str) -> bytes:

@@ -1,18 +1,18 @@
 # System service: starts at boot like Ollama's did, but runs as operatore so
-# it uses the same models, config (~/.config/sallm-server/config.yaml),
-# logs and engine as `sallm-server` run by hand.
+# it uses the same models, config (~/.config/sallama/config.yaml),
+# logs and engine as `sallama` run by hand.
 # Install: see deploy/cutover.md ("System service").
 [Unit]
-Description=sallm-server: local model server (Ollama-compatible API on 127.0.0.1:11434)
+Description=sallama: local model server (Ollama-compatible API on 127.0.0.1:11434)
 After=network.target
 
 [Service]
 User=operatore
 Group=operatore
-ExecStart=/home/operatore/projects/sallm-server/.venv/bin/sallm-server serve
-# Admin socket for `sallm-server top` and the CLI: /run/sallm-server/admin.sock
+ExecStart=/home/operatore/projects/sallama/.venv/bin/sallama serve
+# Admin socket for `sallama top` and the CLI: /run/sallama/admin.sock
 # (mode 600, owner operatore). The CLI finds it there on its own.
-RuntimeDirectory=sallm-server
+RuntimeDirectory=sallama
 RuntimeDirectoryMode=0700
 Restart=on-failure
 RestartSec=3

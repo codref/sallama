@@ -6,12 +6,12 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from sallm_server import config_edit
-from sallm_server.admin import create_admin_app
-from sallm_server.api import create_app
-from sallm_server.config import Settings, load_settings
-from sallm_server.manager import ModelManager
-from sallm_server.stats import Stats
+from sallama import config_edit
+from sallama.admin import create_admin_app
+from sallama.api import create_app
+from sallama.config import Settings, load_settings
+from sallama.manager import ModelManager
+from sallama.stats import Stats
 
 from helpers import add_model, model_store
 from test_chat import ChatEngine
@@ -19,7 +19,7 @@ from test_chat import ChatEngine
 
 @pytest.fixture
 def env(tmp_path, monkeypatch):
-    monkeypatch.setattr("sallm_server.admin.gpu_status", lambda: [])
+    monkeypatch.setattr("sallama.admin.gpu_status", lambda: [])
     ChatEngine.instances.clear()
     ChatEngine.fail = None
     config = tmp_path / "config.yaml"
@@ -158,13 +158,13 @@ def test_tui_against_fake_server(env):
     """Drive the UI headless: tables fill, edit saves, keys don't crash."""
     from textual.widgets import Input, TabbedContent
 
-    from sallm_server.tui import AskText, EditModel, SallmTop
+    from sallama.tui import AskText, EditModel, SallamaTop
 
     api, admin, settings, manager = env
     transport = httpx.ASGITransport(app=admin.app)
 
     async def go():
-        app = SallmTop(settings, transport=transport)
+        app = SallamaTop(settings, transport=transport)
         async with app.run_test(size=(140, 30)) as pilot:
 
             async def until(cond, what, timeout=10.0):
@@ -222,7 +222,7 @@ def test_big_model_uses_both_gpus(env):
 
 
 def test_load_error_is_short_and_detects_oom():
-    from sallm_server.engine import OutOfMemory, load_error
+    from sallama.engine import OutOfMemory, load_error
 
     tail = ("0.00.05 I srv load_model: loading model 'x'\n"
             "0.00.75 E ggml_backend_cuda_buffer_type_alloc_buffer: allocating 12380.03 MiB on device 0: "
@@ -241,7 +241,7 @@ def test_load_error_is_short_and_detects_oom():
 
 def test_evicts_idle_models_when_out_of_memory(env, monkeypatch):
     """A GPU 'fits' two models: loading a third unloads the largest idle one."""
-    from sallm_server.engine import OutOfMemory
+    from sallama.engine import OutOfMemory
 
     api, admin, settings, manager = env
     settings.scheduler.load_wait = 0.3  # busy models: wait briefly, then fail
@@ -255,7 +255,7 @@ def test_evicts_idle_models_when_out_of_memory(env, monkeypatch):
             raise OutOfMemory(f"{self.spec.name} does not fit")
         await original(self)
 
-    from sallm_server.store import Model
+    from sallama.store import Model
 
     monkeypatch.setattr(Model, "size", property(lambda m: 10**12 if m.name.display == "big:30b" else 10**6))
     ChatEngine.start = start
@@ -283,8 +283,8 @@ def test_loading_engine_is_not_another_process(env, monkeypatch):
     _api, admin, _settings, _manager = env
     gpu = {"index": 0, "name": "RTX", "used": 12 << 30, "total": 16 << 30, "util": 0, "temp": 40,
            "pids": {111: 9 << 30, 222: 3 << 30}}
-    monkeypatch.setattr("sallm_server.admin.gpu_status", lambda: [dict(gpu, pids=dict(gpu["pids"]))])
-    monkeypatch.setattr("sallm_server.admin.parent_pid", lambda pid: os.getpid() if pid == 111 else 1)
+    monkeypatch.setattr("sallama.admin.gpu_status", lambda: [dict(gpu, pids=dict(gpu["pids"]))])
+    monkeypatch.setattr("sallama.admin.parent_pid", lambda pid: os.getpid() if pid == 111 else 1)
     [g] = admin.get("/admin/state").json()["gpus"]
     assert g["starting"] == 9 << 30 and g["others"] == 3 << 30
 
@@ -292,7 +292,7 @@ def test_loading_engine_is_not_another_process(env, monkeypatch):
 def test_parent_pid_reads_proc():
     import os
 
-    from sallm_server.admin import parent_pid
+    from sallama.admin import parent_pid
 
     assert parent_pid(os.getpid()) == os.getppid()
     assert parent_pid(2**30) == 0

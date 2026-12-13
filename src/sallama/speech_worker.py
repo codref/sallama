@@ -1,15 +1,15 @@
 """One speech model in its own process (PLAN.md §3, M4).
 
-Run by sallm-server with the Python of the environment that has the speech
+Run by sallama with the Python of the environment that has the speech
 libraries (parakeet's: torch, NeMo, faster-whisper, kokoro), not ours:
 
     <python> speech_worker.py --family stt --backend nemo \
         --model nvidia/parakeet-tdt-0.6b-v3 --port 40123 --device cuda
 
 It loads the model, then answers on 127.0.0.1 (stdlib HTTP server, so it
-needs nothing from sallm-server's environment). The loading and inference
+needs nothing from sallama's environment). The loading and inference
 code is parakeet's own (``pawn_core``, ``pawn_diarize``), so results match
-what parakeet produced in-process. sallm-server shows the worker one GPU
+what parakeet produced in-process. sallama shows the worker one GPU
 (CUDA_VISIBLE_DEVICES), so "cuda" is that GPU. Killing the process is how
 its memory is given back.
 
@@ -24,7 +24,7 @@ Families and endpoints:
   language_prob, duration.
 - tts (kokoro): POST /speech, JSON {input, voice, speed, language}. WAV.
 - tts (xtts): the same; ``voice`` is a cloned voice (a folder of WAV
-  samples under ``--voices-dir``, kept by sallm-server's /v1/audio/voices)
+  samples under ``--voices-dir``, kept by sallama's /v1/audio/voices)
   or ``@Name`` for a built-in speaker. An unknown voice is a 404. Loads only
   with ``--accept-license`` (Coqui Public Model License, non-commercial).
 - diarize (nemotron | pyannote): POST /diarize, audio bytes. JSON: turns
@@ -37,7 +37,7 @@ Families and endpoints:
 
 Every reply carries ``X-Audio-Seconds`` (the input's length, when it is
 audio) and, on a GPU, ``X-Work-Bytes``: the peak memory the request took
-beyond what was allocated before it. sallm-server learns from these how much
+beyond what was allocated before it. sallama learns from these how much
 GPU memory a request of a given length needs (M4b). After each request the
 allocator's cache is emptied, so free memory goes back to the weights.
 """
@@ -241,7 +241,7 @@ class XTTS:
     def __init__(self, model: str, device: str, voices_dir: str, accept_license: bool):
         if not accept_license:
             raise RuntimeError("XTTS-v2 is under the Coqui Public Model License (non-commercial); add "
-                               "tts/xtts-v2 to speech.accept_licenses in sallm-server's config to use it")
+                               "tts/xtts-v2 to speech.accept_licenses in sallama's config to use it")
         os.environ["COQUI_TOS_AGREED"] = "1"
         from pawn_core.tts_worker import XTTS_LANG_IDS, _soundfile_loader
         from TTS.api import TTS as CoquiTTS
@@ -405,10 +405,10 @@ def _release() -> None:
 # ── HTTP ─────────────────────────────────────────────────────────────────────
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "sallm-speech-worker"
+    server_version = "sallama-speech-worker"
     worker = None  # the loaded family object
     info: dict = {}
-    lock = threading.Lock()  # one inference at a time (sallm-server sends one anyway)
+    lock = threading.Lock()  # one inference at a time (sallama sends one anyway)
 
     def log_message(self, fmt, *args):  # quieter than the default (stderr per request)
         log.debug(fmt, *args)
@@ -513,7 +513,7 @@ def download(family: str, backend: str, model: str) -> None:
 
     if family == "tts" and backend == "xtts":
         if not OPTIONS.get("accept_license"):
-            raise SystemExit("XTTS-v2 needs speech.accept_licenses: [tts/xtts-v2] in sallm-server's config")
+            raise SystemExit("XTTS-v2 needs speech.accept_licenses: [tts/xtts-v2] in sallama's config")
         os.environ["COQUI_TOS_AGREED"] = "1"
         from TTS.utils.manage import ModelManager
 
@@ -544,7 +544,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--accept-license", action="store_true")
     args = p.parse_args(argv)
     OPTIONS.update(voices_dir=args.voices_dir, accept_license=args.accept_license)
-    # parakeet's engines would send the work back to sallm-server.
+    # parakeet's engines would send the work back to sallama.
     os.environ.pop("PAWN_MODELS__SPEECH_SERVER", None)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     if args.download:

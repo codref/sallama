@@ -7,8 +7,8 @@ import json
 import httpx
 import pytest
 
-from sallm_server.pull import PullError, pull
-from sallm_server.store import MT_CONFIG, MT_MANIFEST, MT_MODEL
+from sallama.pull import PullError, pull
+from sallama.store import MT_CONFIG, MT_MANIFEST, MT_MODEL
 
 from helpers import model_store
 

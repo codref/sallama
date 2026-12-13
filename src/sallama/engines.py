@@ -2,7 +2,7 @@
 
 Ollama ships a CUDA build of llama-server for these cards (sm_120) with
 support for the models it serves (gemma4, qwen3.5/4, decision models).
-Running it from Ollama's folder ties sallm-server to Ollama's install: an
+Running it from Ollama's folder ties sallama to Ollama's install: an
 upgrade changes the engine under us, an uninstall removes it. So we copy
 what the engine needs (~1.2 GB) into ``<home>/engine/<version>`` and point
 ``<home>/engine/current`` at it. Upgrading is a new copy, rolling back is

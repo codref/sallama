@@ -10,13 +10,13 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from sallm_server import audio, chunks, speech
-from sallm_server.api import create_app
-from sallm_server.config import Settings, load_settings
-from sallm_server.engine import ModelSpec
-from sallm_server.manager import ModelManager
-from sallm_server.names import ModelName
-from sallm_server.store import ModelNotFound
+from sallama import audio, chunks, speech
+from sallama.api import create_app
+from sallama.config import Settings, load_settings
+from sallama.engine import ModelSpec
+from sallama.manager import ModelManager
+from sallama.names import ModelName
+from sallama.store import ModelNotFound
 
 from helpers import add_model, model_store
 
@@ -176,7 +176,7 @@ def test_speech_settings_from_yaml(tmp_path):
 
 
 def test_worker_argv_and_env(tmp_path):
-    from sallm_server.speech import SpeechWorker
+    from sallama.speech import SpeechWorker
 
     settings = Settings(home=tmp_path)
     settings.speech.python = "/py"
@@ -206,7 +206,7 @@ def test_transcription_formats(client):
     worker = FakeWorker.instances[-1]
     path, content, _, params = worker.calls[-1]
     assert path == "/transcribe" and content[:4] == b"RIFF" and params["suffix"] == ".wav"
-    assert r.headers["X-Sallm-Device"] == "CUDA1"
+    assert r.headers["X-Sallama-Device"] == "CUDA1"
     assert worker.spec.name == "stt/parakeet-tdt-0.6b-v3:latest"
 
     r = client.post("/v1/audio/transcriptions", files=files, data={
@@ -296,7 +296,7 @@ def test_pull_speech_model(tmp_path, monkeypatch):
     """pull runs the worker's --download, then writes the manifest."""
     import asyncio
 
-    from sallm_server.pull import pull
+    from sallama.pull import pull
 
     store = model_store(tmp_path)
     seen = []
@@ -340,25 +340,25 @@ def test_metrics_endpoint(setup):
         manager.stats.unload("chat:x", "evicted for gemma4:26b")
         text = c.get("/metrics").text
     lines = text.splitlines()
-    assert 'sallm_requests_total{model="tts/kokoro:latest",priority="speech",status="ok"} 2' in lines
-    assert 'sallm_cached_tokens_total{model="chat:x"} 90' in lines
-    assert 'sallm_generation_seconds_total{model="chat:x"} 0.5' in lines
-    assert 'sallm_model_unloads_total{model="chat:x",reason="evicted"} 1' in lines
-    assert 'sallm_model_loads_total{model="tts/kokoro:latest",status="ok"} 1' in lines
-    assert 'sallm_model_loaded{model="tts/kokoro:latest",kind="tts",device="CUDA1"} 1' in lines
-    assert 'sallm_request_duration_seconds_count{model="tts/kokoro:latest"} 2' in lines
-    assert any(l.startswith('sallm_request_duration_seconds_bucket{model="tts/kokoro:latest",le="+Inf"} 2')
+    assert 'sallama_requests_total{model="tts/kokoro:latest",priority="speech",status="ok"} 2' in lines
+    assert 'sallama_cached_tokens_total{model="chat:x"} 90' in lines
+    assert 'sallama_generation_seconds_total{model="chat:x"} 0.5' in lines
+    assert 'sallama_model_unloads_total{model="chat:x",reason="evicted"} 1' in lines
+    assert 'sallama_model_loads_total{model="tts/kokoro:latest",status="ok"} 1' in lines
+    assert 'sallama_model_loaded{model="tts/kokoro:latest",kind="tts",device="CUDA1"} 1' in lines
+    assert 'sallama_request_duration_seconds_count{model="tts/kokoro:latest"} 2' in lines
+    assert any(l.startswith('sallama_request_duration_seconds_bucket{model="tts/kokoro:latest",le="+Inf"} 2')
                for l in lines)
-    assert 'sallm_gpu_utilization_ratio{gpu="1"} 0.4' in lines
+    assert 'sallama_gpu_utilization_ratio{gpu="1"} 0.4' in lines
     # Every sample line parses as name{labels} value.
     import re
     for line in lines:
         if line and not line.startswith("#"):
-            assert re.fullmatch(r'sallm_[a-z_]+(\{[^}]*\})? [-0-9.e+]+', line), line
+            assert re.fullmatch(r'sallama_[a-z_]+(\{[^}]*\})? [-0-9.e+]+', line), line
 
 
 def test_show_command(setup, capsys, monkeypatch):
-    from sallm_server import cli
+    from sallama import cli
 
     settings, store, _ = setup
     monkeypatch.setattr(cli, "load_settings", lambda path=None: settings)
@@ -383,36 +383,36 @@ def _devices(manager):
 
 
 def test_device_from_header_field_and_config(setup):
-    from sallm_server.config import ModelSettings
+    from sallama.config import ModelSettings
 
     settings, store, manager = setup
     files = {"file": ("a.wav", b"x", "audio/wav")}
     with TestClient(create_app(settings, store, manager)) as c:
-        r = c.post("/v1/audio/transcriptions", files=files, headers={"X-Sallm-Device": "cpu"})
-        assert r.status_code == 200 and r.headers["X-Sallm-Device"] == "cpu"
+        r = c.post("/v1/audio/transcriptions", files=files, headers={"X-Sallama-Device": "cpu"})
+        assert r.status_code == 200 and r.headers["X-Sallama-Device"] == "cpu"
         r = c.post("/v1/audio/transcriptions", files=files, data={"device": "cuda:0"},
-                   headers={"X-Sallm-Device": "cpu"})  # the field wins over the header
-        assert r.headers["X-Sallm-Device"] == "CUDA0"
+                   headers={"X-Sallama-Device": "cpu"})  # the field wins over the header
+        assert r.headers["X-Sallama-Device"] == "CUDA0"
         r = c.post("/v1/audio/transcriptions", files=files, data={"device": "CUDA1"})  # = default instance
-        assert r.headers["X-Sallm-Device"] == "CUDA1"
+        assert r.headers["X-Sallama-Device"] == "CUDA1"
         assert _devices(manager) == [(PARAKEET, "CUDA1"), (PARAKEET + "@CUDA0", "CUDA0"),
                                      (PARAKEET + "@cpu", "cpu")]
         assert c.post("/v1/audio/transcriptions", files=files, data={"device": "tpu"}).status_code == 400
         # The model's own device in the config wins over the client.
         settings.models[PARAKEET] = ModelSettings(device="cpu")
         r = c.post("/v1/audio/transcriptions", files=files, data={"device": "CUDA0"})
-        assert r.headers["X-Sallm-Device"] == "cpu"
+        assert r.headers["X-Sallama-Device"] == "cpu"
         del settings.models[PARAKEET]
         settings.speech.client_device = False
-        r = c.post("/v1/audio/transcriptions", files=files, headers={"X-Sallm-Device": "cpu"})
-        assert r.headers["X-Sallm-Device"] == "CUDA1"
+        r = c.post("/v1/audio/transcriptions", files=files, headers={"X-Sallama-Device": "cpu"})
+        assert r.headers["X-Sallama-Device"] == "CUDA1"
         # Unloading the model stops all of its instances.
         assert c.request("DELETE", "/api/delete", json={"model": "stt/parakeet-tdt-0.6b-v3"}).status_code == 200
         assert all(not k.startswith(PARAKEET) for k, _ in _devices(manager))
 
 
 def test_instance_keys():
-    from sallm_server.manager import instance_key, split_key
+    from sallama.manager import instance_key, split_key
 
     assert instance_key("stt/p:latest", None) == "stt/p:latest"
     assert split_key("stt/p:latest@cpu") == ("stt/p:latest", "cpu")
@@ -428,7 +428,7 @@ class OOMWorker(FakeWorker):
     """Runs out of GPU memory on every GPU; fine on the CPU."""
 
     async def call(self, path, **kw):
-        from sallm_server.engine import OutOfMemory
+        from sallama.engine import OutOfMemory
 
         if (self.spec.device or "").lower() != "cpu":
             self.calls.append((path, None, None, None))
@@ -442,13 +442,13 @@ def test_out_of_memory_moves_to_the_next_device(setup):
     files = {"file": ("a.wav", b"x", "audio/wav")}
     with TestClient(create_app(settings, store, manager)) as c:
         r = c.post("/v1/audio/transcriptions", files=files)
-        assert r.status_code == 200 and r.headers["X-Sallm-Device"] == "cpu"
+        assert r.status_code == 200 and r.headers["X-Sallama-Device"] == "cpu"
         assert manager.speech_counters["oom_retry"] == 2  # CUDA1, then CUDA0, then the CPU
         assert manager.speech_counters["cpu_fallback"] == 1
         settings.speech.cpu_fallback = False
         r = c.post("/v1/audio/transcriptions", files=files)
         assert r.status_code >= 500 and "out of memory" in r.text
-        r = c.post("/v1/audio/transcriptions", files=files, headers={"X-Sallm-Device": "gpu"})
+        r = c.post("/v1/audio/transcriptions", files=files, headers={"X-Sallama-Device": "gpu"})
         assert r.status_code >= 500
 
 
@@ -539,7 +539,7 @@ def test_long_transcription_runs_on_two_gpus(setup):
         body = r.json()
         extra = next(l for l in manager.running() if l.key.endswith("@CUDA0"))
         assert extra.keep_alive == 60  # a worker loaded for the split leaves soon
-    assert r.headers["X-Sallm-Device"] == "CUDA0,CUDA1"
+    assert r.headers["X-Sallama-Device"] == "CUDA0,CUDA1"
     assert manager.speech_counters["chunks"] == 5  # 10 + 10 + 10 + 10 + 5 s
     assert body["text"] == " ".join(["hello world"] * 5) and body["duration"] == 7.5
     starts = [w["start"] for w in body["words"]]
@@ -548,7 +548,7 @@ def test_long_transcription_runs_on_two_gpus(setup):
     manager._gpu_reader = lambda: _gpus(free1=12, free0=0.5)
     with TestClient(create_app(settings, store, manager)) as c3:
         r = c3.post("/v1/audio/transcriptions", files=files)
-        assert r.status_code == 200 and r.headers["X-Sallm-Device"] == "CUDA1"
+        assert r.status_code == 200 and r.headers["X-Sallama-Device"] == "CUDA1"
     assert manager.speech_counters["chunks"] == 10
     # Short audio, or a device asked for, runs as one request.
     c2 = TestClient(create_app(settings, store, manager))
@@ -576,7 +576,7 @@ def test_command_asr_fields(setup):
         r = c.post("/v1/audio/transcriptions", files={"file": ("c.wav", b"x", "audio/wav")},
                    data={"model": "stt/faster-whisper-small", "response_format": "verbose_json",
                          "languages": "it,en", "prompts": '{"it": "luce"}', "prompt": ""},
-                   headers={"X-Sallm-Priority": "interactive"})
+                   headers={"X-Sallama-Priority": "interactive"})
         assert r.status_code == 200, r.text
         assert [e.priority for e in manager.stats.events if e.kind == "request"] == ["interactive"]
     body = r.json()
@@ -590,7 +590,7 @@ def test_command_asr_fields(setup):
 def test_xtts_license_and_worker_flags(tmp_path):
     import asyncio
 
-    from sallm_server.speech import SpeechWorker
+    from sallama.speech import SpeechWorker
 
     store = model_store(tmp_path)
 
@@ -647,7 +647,7 @@ def test_out_of_memory_message_teaches_the_need():
 
 def test_out_of_memory_reranks_the_rest(setup):
     """Learning "20 GiB" on GPU1 skips GPU0 (16 GB): straight to the CPU."""
-    from sallm_server.engine import OutOfMemory
+    from sallama.engine import OutOfMemory
 
     settings, store, _ = setup
 
@@ -661,7 +661,7 @@ def test_out_of_memory_reranks_the_rest(setup):
     manager._gpu_reader = lambda: _gpus(free1=12, free0=12)
     with TestClient(create_app(settings, store, manager)) as c:
         r = c.post("/v1/audio/diarize", files={"file": ("m.wav", b"SECONDS=900", "audio/wav")})
-        assert r.status_code == 200 and r.headers["X-Sallm-Device"] == "cpu"
+        assert r.status_code == 200 and r.headers["X-Sallama-Device"] == "cpu"
         assert sorted(l.spec.device for l in manager.running()) == ["CUDA1", "cpu"]  # no copy on GPU0
         # The next long one goes to the CPU first.
         assert manager.speech_counters["oom_retry"] == 1

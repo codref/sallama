@@ -54,7 +54,7 @@ def _claim_socket(path) -> None:
         except OSError:
             path.unlink()
             return
-    raise SystemExit(f"error: another sallm-server is running (admin socket {path})")
+    raise SystemExit(f"error: another sallama is running (admin socket {path})")
 
 
 def cmd_serve(args, settings) -> int:
@@ -286,7 +286,7 @@ class AdminClient:
 
         self.socket = settings.admin_socket
         self.http = httpx.Client(
-            transport=httpx.HTTPTransport(uds=str(self.socket)), base_url="http://sallm", timeout=600
+            transport=httpx.HTTPTransport(uds=str(self.socket)), base_url="http://sallama", timeout=600
         )
 
     def call(self, method: str, path: str, **kwargs):
@@ -295,7 +295,7 @@ class AdminClient:
         try:
             resp = self.http.request(method, path, **kwargs)
         except httpx.TransportError:
-            raise SystemExit(f"error: no server on {self.socket} (is `sallm-server serve` running?)") from None
+            raise SystemExit(f"error: no server on {self.socket} (is `sallama serve` running?)") from None
         data = resp.json()
         if resp.status_code >= 400:
             raise SystemExit(f"error: {data.get('error', data)}")
@@ -346,7 +346,7 @@ def cmd_set(args, settings) -> int:
     if r["applies"] == "now":
         print("applied now")
     elif r["pending_restart"]:
-        print(f"applies on next load; run `sallm-server reload {r['model']}` to apply now")
+        print(f"applies on next load; run `sallama reload {r['model']}` to apply now")
     else:
         print("applies when the model next loads")
     if r["server_restart_needed"]:
@@ -380,16 +380,16 @@ def cmd_priority(args, settings) -> int:
         return 0
     if args.action == "set":
         if not args.model or not args.value:
-            raise SystemExit("usage: sallm-server priority set --model MODEL CLASS|default")
+            raise SystemExit("usage: sallama priority set --model MODEL CLASS|default")
         value = None if args.value == "default" else args.value
         r = client.call("POST", "/admin/set", json={"model": args.model, "key": "priority", "value": value})
         print(f"{r['model']}: priority = {r['value'] or 'default'} (applies now)")
         return 0
     r = client.call("GET", "/admin/scheduler")
     print(f"classes, highest first: {', '.join(r['classes'])}")
-    print("order: header X-Sallm-Priority, then client rules, then model rules / model priority, "
+    print("order: header X-Sallama-Priority, then client rules, then model rules / model priority, "
           f"then default ({r['default_priority']})")
-    print("rules:" if r["rules"] else "rules: none (sallm-server priority add --client NAME CLASS)")
+    print("rules:" if r["rules"] else "rules: none (sallama priority add --client NAME CLASS)")
     for rule in r["rules"]:
         print(f"  {rule['index']}. {_rule_text(rule)}")
     for name, p in (r.get("model_priorities") or {}).items():
@@ -408,7 +408,7 @@ def cmd_scheduler(args, settings) -> int:
     client = AdminClient(settings)
     if args.key:
         if args.value is None:
-            raise SystemExit("usage: sallm-server scheduler KEY VALUE ('default' resets it)")
+            raise SystemExit("usage: sallama scheduler KEY VALUE ('default' resets it)")
         r = client.call("POST", "/admin/scheduler/set", json={"key": args.key, "value": args.value})
         print(f"{r['key']} = {'default' if r['value'] is None else r['value']} (applies now)")
         return 0
@@ -436,7 +436,7 @@ def cmd_config(args, settings) -> int:
         r = client.call("POST", "/admin/config/reload")
         print(f"reloaded {r['path']}")
         for name in r["pending_restart"]:
-            print(f"  {name}: settings changed, applies on reload (`sallm-server reload {name}`)")
+            print(f"  {name}: settings changed, applies on reload (`sallama reload {name}`)")
         if r["server_restart_needed"]:
             print(f"  needs a server restart: {', '.join(r['server_restart_needed'])}")
         return 0
@@ -485,7 +485,7 @@ def cmd_engine(args, settings) -> int:
     for r in rows:
         print(f"{'*' if r['current'] else ' '} {r['name']:24} {r['version']}")
     if not rows:
-        print("no pinned copy yet: `sallm-server engine install`")
+        print("no pinned copy yet: `sallama engine install`")
     return 0
 
 
@@ -505,7 +505,10 @@ def cmd_import(args, settings) -> int:
         os.environ["HOME"] = str(user_home)
         for var in ("XDG_DATA_HOME", "XDG_CONFIG_HOME"):
             os.environ.pop(var, None)
-        settings = load_settings(args.config or (user_home / ".config/sallm-server/config.yaml"))
+        settings = load_settings(args.config or (
+            user_home / ".config/sallm-server/config.yaml"
+            if not (user_home / ".config/sallama").exists() and (user_home / ".config/sallm-server").exists()
+            else user_home / ".config/sallama/config.yaml"))
         owner = (uid, gid)
     source = Path(args.source)
     if not os.access(source / "manifests", os.R_OK | os.X_OK):
@@ -535,7 +538,7 @@ def cmd_top(args, settings) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="sallm-server")
+    parser = argparse.ArgumentParser(prog="sallama")
     parser.add_argument("--config", help="YAML settings file")
     sub = parser.add_subparsers(dest="command", required=True)
     p = sub.add_parser("serve", help="run the API server")
@@ -577,7 +580,7 @@ def main(argv: list[str] | None = None) -> int:
                                    "`priority set --model qwen3-embedding:0.6b batch`.")
     p.add_argument("action", nargs="?", choices=["show", "add", "rm", "set"], default="show")
     p.add_argument("value", nargs="?", help="add/set: the class; rm: the rule number")
-    p.add_argument("--client", help="glob on the X-Sallm-Client header")
+    p.add_argument("--client", help="glob on the X-Sallama-Client header")
     p.add_argument("--addr", help="glob on the source address")
     p.add_argument("--user-agent", dest="user_agent", help="glob on the User-Agent header")
     p.add_argument("--model", help="glob on the model name (set: the model)")

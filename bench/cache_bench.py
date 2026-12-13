@@ -220,7 +220,7 @@ def main() -> int:
                           session=args.session)
         wall = time.time() - t0
         calls.append(("main", res["prompt_eval_count"]))
-        direct_reuse.append(res.get("prompt_cache_count", -1))  # sallm-server only
+        direct_reuse.append(res.get("prompt_cache_count", -1))  # sallama only
         answer = res["message"]["content"]
         history[-1] = user(q)
         history.append(assistant(answer))
@@ -236,7 +236,7 @@ def main() -> int:
         print(f"turn {i+1:2d}: prompt {res['prompt_eval_count']:5d} tok, "
               f"{turns[-1]['prompt_ms']:5d} ms prompt, {wall:5.1f} s wall", flush=True)
 
-    # sallm-server reports reuse in the reply; Ollama only in its log.
+    # sallama reports reuse in the reply; Ollama only in its log.
     # Match our calls to log lines by token count, in order.
     log = [] if all(r >= 0 for r in direct_reuse) else log_prompts(since)
     pos = 0

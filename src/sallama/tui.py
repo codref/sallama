@@ -1,4 +1,4 @@
-"""``sallm-server top``: monitor and manage a running server from a terminal.
+"""``sallama top``: monitor and manage a running server from a terminal.
 
 A client of the admin API (Unix socket); it reads and changes nothing else.
 Tabs: Overview (GPUs, RAM, loaded models with queues, warm models, recent
@@ -91,7 +91,7 @@ class Admin:
         self.socket = settings.admin_socket
         self.http = httpx.AsyncClient(
             transport=transport or httpx.AsyncHTTPTransport(uds=str(self.socket)),
-            base_url="http://sallm", timeout=600,
+            base_url="http://sallama", timeout=600,
         )
 
     async def call(self, method: str, path: str, **kwargs):
@@ -216,8 +216,8 @@ class EditModel(ModalScreen[dict | None]):
 
 # ── the app ──────────────────────────────────────────────────────────────────
 
-class SallmTop(App):
-    TITLE = "sallm-server"
+class SallamaTop(App):
+    TITLE = "sallama"
     CSS = f"""
     Screen {{ background: {T.PAGE}; overflow: hidden; }}
     TabbedContent {{ height: 1fr; }}
@@ -314,7 +314,7 @@ class SallmTop(App):
         self.log_source = ""
 
     def compose(self) -> ComposeResult:
-        yield Static(Text("♟ // SALLM-SERVER   connecting…", style=T.NEON), id="status")
+        yield Static(Text("♟ // SALLAMA   connecting…", style=T.NEON), id="status")
         with TabbedContent(initial="overview"):
             with TabPane("OVERVIEW", id="overview"):
                 yield Static(id="gpus")
@@ -372,7 +372,7 @@ class SallmTop(App):
         try:
             st = await self.admin.call("GET", "/admin/state")
         except AdminError as exc:
-            status.update(Text.assemble(("♟ // SALLM-SERVER   ", f"bold {T.NEON}"),
+            status.update(Text.assemble(("♟ // SALLAMA   ", f"bold {T.NEON}"),
                                         (f"✗ LINK DOWN — {exc} — retrying", f"bold {T.BAD}")))
             return
         up = duration(st["now"] - st["started_at"])
@@ -602,7 +602,7 @@ class SallmTop(App):
             else ("none (P on a model pins it)", T.MUTED), "\n",
             label("model classes"), "  ", Text(", ".join(f"{n} → {p}" for n, p in mp.items()))
             if mp else ("none (e on a model sets it)", T.MUTED),
-            "\n", ("Header X-Sallm-Priority wins over all rules; speech outranks everything.", T.MUTED),
+            "\n", ("Header X-Sallama-Priority wins over all rules; speech outranks everything.", T.MUTED),
         ))
 
     @work(exclusive=True, group="log")
@@ -837,6 +837,6 @@ class SallmTop(App):
 
 
 def run(settings: Settings) -> int:
-    SallmTop(settings).run()
+    SallamaTop(settings).run()
     return 0
 

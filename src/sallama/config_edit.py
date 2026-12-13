@@ -146,8 +146,8 @@ def _load(path: Path):
     y = _yaml()
     doc = y.load(path.read_text()) if path.exists() else None
     if doc is None:
-        doc = y.load("# sallm-server settings. Edited by `sallm-server set` and the UI;\n"
-                     "# hand edits are fine too (then `sallm-server config reload`).\n{}\n")
+        doc = y.load("# sallama settings. Edited by `sallama set` and the UI;\n"
+                     "# hand edits are fine too (then `sallama config reload`).\n{}\n")
     return y, doc
 
 

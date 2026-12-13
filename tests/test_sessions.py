@@ -6,9 +6,9 @@ import asyncio
 import contextlib
 import json
 
-from sallm_server import sessions
-from sallm_server.cooldown import Parking
-from sallm_server.engine import ModelSpec, build_argv
+from sallama import sessions
+from sallama.cooldown import Parking
+from sallama.engine import ModelSpec, build_argv
 
 from test_chat import FakeResponse
 from test_scheduler import GPUEngine, sched  # noqa: F401 (fixture)

@@ -84,7 +84,7 @@ class ModelSpec:
     # Where llama-server may save and restore slots (parked prompt caches).
     # Derived from the other fields, so not part of equality.
     slot_dir: Path | None = field(default=None, compare=False)
-    # sallm-server picks the slot of each request and parks idle slots
+    # sallama picks the slot of each request and parks idle slots
     # itself (session affinity), so the engine's own RAM prompt cache is off:
     # it would clear idle slots on every new task (with --kv-unified), and a
     # cleared slot cannot be parked or kept for its conversation.

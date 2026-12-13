@@ -1,22 +1,22 @@
 #!/usr/bin/env bash
-# After the cut-over: is sallm-server answering on 11434 and serving models?
+# After the cut-over: is sallama answering on 11434 and serving models?
 set -u
 URL=${1:-http://127.0.0.1:11434}
 ok=0; bad=0
 pass() { echo "  ok    $1"; ok=$((ok+1)); }
 fail() { echo "  FAIL  $1"; bad=$((bad+1)); }
 
-echo "sallm-server check against $URL"
+echo "sallama check against $URL"
 root=$(curl -s --max-time 5 "$URL/") || root=""
-[[ "$root" == *"sallm-server"* ]] && pass "port answers as sallm-server" || fail "port answers as: ${root:-nothing} (Ollama still running?)"
+[[ "$root" == *"sallama"* ]] && pass "port answers as sallama" || fail "port answers as: ${root:-nothing} (Ollama still running?)"
 
-if systemctl is-active --quiet sallm-server; then pass "system service active"
-elif systemctl --user is-active --quiet sallm-server; then pass "user service active"
-else fail "sallm-server service not active (system or user)"; fi
+if systemctl is-active --quiet sallama; then pass "system service active"
+elif systemctl --user is-active --quiet sallama; then pass "user service active"
+else fail "sallama service not active (system or user)"; fi
 systemctl is-active --quiet ollama && fail "ollama service still active" || pass "ollama service stopped"
 
-sock=/run/sallm-server/admin.sock
-[[ -d /run/sallm-server ]] || sock=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/sallm-server.sock
+sock=/run/sallama/admin.sock
+[[ -d /run/sallama ]] || sock=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/sallama.sock
 [[ -S "$sock" ]] && pass "admin socket $sock" || fail "no admin socket at $sock"
 
 n=$(curl -s --max-time 5 "$URL/api/tags" | python3 -c "import json,sys; print(len(json.load(sys.stdin)['models']))" 2>/dev/null)
@@ -38,15 +38,15 @@ v1=$(curl -s --max-time 60 "$URL/v1/chat/completions" -d '{"model":"gemma4:e4b-i
 tmp=$(mktemp -d)
 code=$(curl -s --max-time 180 -o "$tmp/s.wav" -w "%{http_code}" "$URL/v1/audio/speech" -H 'content-type: application/json' \
   -d '{"model":"tts-1","input":"The quick brown fox jumps over the lazy dog.","voice":"af_heart","response_format":"wav"}')
-[[ "$code" == 200 ]] && pass "speech (tts) answers" || fail "speech: HTTP $code (sallm-server pull tts/kokoro?)"
+[[ "$code" == 200 ]] && pass "speech (tts) answers" || fail "speech: HTTP $code (sallama pull tts/kokoro?)"
 heard=$(curl -s --max-time 180 "$URL/v1/audio/transcriptions" -F file=@"$tmp/s.wav" -F model=whisper-1 -F response_format=text 2>/dev/null)
-[[ "${heard,,}" == *"lazy dog"* ]] && pass "transcription hears it back" || fail "transcription: ${heard:-no reply} (sallm-server pull stt/parakeet-tdt-0.6b-v3?)"
+[[ "${heard,,}" == *"lazy dog"* ]] && pass "transcription hears it back" || fail "transcription: ${heard:-no reply} (sallama pull stt/parakeet-tdt-0.6b-v3?)"
 dev=$(curl -s --max-time 180 -D - -o /dev/null "$URL/v1/audio/transcriptions" -F file=@"$tmp/s.wav" -F model=whisper-1 \
-  -H 'X-Sallm-Device: cpu' | tr -d '\r' | sed -n 's/^x-sallm-device: //Ip')
-[[ "$dev" == "cpu" ]] && pass "X-Sallm-Device: cpu runs on the CPU" || fail "forced CPU ran on: ${dev:-no reply}"
+  -H 'X-Sallama-Device: cpu' | tr -d '\r' | sed -n 's/^x-sallama-device: //Ip')
+[[ "$dev" == "cpu" ]] && pass "X-Sallama-Device: cpu runs on the CPU" || fail "forced CPU ran on: ${dev:-no reply}"
 rm -rf "$tmp"
 
-m=$(curl -s --max-time 10 "$URL/metrics" | grep -c '^sallm_')
+m=$(curl -s --max-time 10 "$URL/metrics" | grep -c '^sallama_')
 [[ "${m:-0}" -gt 0 ]] && pass "/metrics: $m samples" || fail "/metrics: nothing"
 
 echo "$ok ok, $bad failed"

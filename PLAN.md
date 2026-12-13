@@ -1,16 +1,16 @@
-# sallm-server — plan
+# sallama — plan
 
 A replacement for Ollama on this server: one process that owns both GPUs and
 serves LLMs, embeddings, speech-to-text and text-to-speech, loading and
 unloading models based on what is waiting in the queues.
 
 Status: M0 done; M1 built (2026-12-12) — its exit test, a day of pawn on
-sallm-server, is running; UI-1 built; M2 and UI-2 built and deployed (system
+sallama, is running; UI-1 built; M2 and UI-2 built and deployed (system
 service), both M2 exit checks pass. M3 deployed (session affinity,
 per-slot parking, window reporting, checkpoint cap 4); its pawn exit test is
 left. M4 (speech), M4b (placement by audio length, CPU/GPU choice,
 parallel chunks, XTTS, command ASR) and M5 (hf.co pull, show, /metrics,
-dashboard) built 2026-12-13, not deployed: needs a sallm-server restart,
+dashboard) built 2026-12-13, not deployed: needs a sallama restart,
 then parakeet switched with `models.speech_server`. See §8.
 
 ---
@@ -93,7 +93,7 @@ them.
 clients (pawn, sallm, coworker, Open WebUI, curl)
         │  Ollama API /api/*      OpenAI API /v1/*
         ▼
-┌─────────────────────── sallm-server (Python, asyncio) ───────────────────────┐
+┌─────────────────────── sallama (Python, asyncio) ───────────────────────┐
 │ API layer ── request → (model, session, priority, est. tokens)               │
 │ Registry  ── manifests, blobs, metadata cache (/api/show answered here)      │
 │ Queues    ── one per model; priority classes; session affinity               │
@@ -101,7 +101,7 @@ clients (pawn, sallm, coworker, Open WebUI, curl)
 │ Placement ── memory estimator per (model, ctx, slots, KV type)               │
 │ Puller    ── Ollama registry, hf.co, speech manifests                        │
 │ Metrics   ── Prometheus: queue wait, load time, cache reuse, VRAM, tokens/s  │
-│ Admin     ── Unix-socket API for `sallm-server top` and CLI (§7)             │
+│ Admin     ── Unix-socket API for `sallama top` and CLI (§7)             │
 └──────┬──────────────────┬──────────────────┬─────────────────────────────────┘
        │ HTTP (local)     │                  │
        ▼                  ▼                  ▼
@@ -117,7 +117,7 @@ clients (pawn, sallm, coworker, Open WebUI, curl)
 
 **Speech workers**: a thin FastAPI wrapper per model family, reusing the
 loading code that already exists in parakeet (`pawn_diarize`). parakeet then
-calls sallm-server rather than loading models itself, and that removes its own
+calls sallama rather than loading models itself, and that removes its own
 idle-unload logic.
 
 ## 4. Scheduler
@@ -181,7 +181,7 @@ This is the part of the plan that addresses slowdowns on long conversations.
   checkpoints.
   Note: Ollama 0.40 already keeps a RAM prompt cache (8 GB, idle slots saved
   on a new task). It only helps when prompts share their start, which is why
-  the sallm layout fix mattered more than the cache itself. What sallm-server
+  the sallm layout fix mattered more than the cache itself. What sallama
   adds is a larger cache, keyed by session, that survives model unloads.
 - **Cool-down after unload** (added 2026-12-12). Unloading a model stops
   its llama-server process. What survives and what does not, measured right
@@ -190,7 +190,7 @@ This is the part of the plan that addresses slowdowns on long conversations.
     (33.6 GB), gemma4:26b (15.9 GB) and gemma4:e4b (4.8 GB) were fully cached
     after being unloaded, so reloads took 2–6 s instead of a cold disk read.
     Nothing protects them: any large file copy or another program's memory
-    pushes them out, and sallm-server does not know whether they are still
+    pushes them out, and sallama does not know whether they are still
     there.
   - *Prompt caches* are lost: the KV cache on the GPU and llama-server's RAM
     prompt cache (8 GB, including gemma's checkpoints) live inside the
@@ -228,7 +228,7 @@ This is the part of the plan that addresses slowdowns on long conversations.
 
 ## 6. Models and downloads
 
-- **`sallm-server pull gemma4:26b`** speaks the Ollama registry protocol (an
+- **`sallama pull gemma4:26b`** speaks the Ollama registry protocol (an
   OCI-style manifest plus blobs, at `registry.ollama.ai`). Same names, same
   tags.
 - **Import the existing Ollama store** (`/usr/share/ollama/.ollama/models`,
@@ -250,7 +250,7 @@ One place to see what the server is doing and to change it, without editing
 YAML or reading logs. It runs in a terminal, so it also works over SSH.
 
 **Two front ends, one admin API**
-- `sallm-server top`: a full-screen terminal UI (Textual, an optional
+- `sallama top`: a full-screen terminal UI (Textual, an optional
   `[ui]` extra) that refreshes about once a second. Read and write.
 - Plain subcommands for scripts and quick changes, the same actions without
   the screen: `pull`, `rm`, `list`, `ps` (exist), plus `load`, `unload`,
@@ -259,7 +259,7 @@ YAML or reading logs. It runs in a terminal, so it also works over SSH.
 - Both talk to an **admin API** on the server (`/admin/*`), never to files or
   engines directly, so what the UI shows is what the server believes. The
   admin API listens only on a Unix socket
-  (`$XDG_RUNTIME_DIR/sallm-server.sock`, mode 600), not on port 11434: LAN
+  (`$XDG_RUNTIME_DIR/sallama.sock`, mode 600), not on port 11434: LAN
   clients get inference, only the local user gets control. A live event
   stream (`/admin/events`, server-sent events) feeds the screen; snapshots
   (`/admin/state`) serve the subcommands.
@@ -267,7 +267,7 @@ YAML or reading logs. It runs in a terminal, so it also works over SSH.
 **Screens**
 
 ```
- sallm-server 0.2 · up 3h12m · 11434                       [1]Overview [2]Models [3]Requests [4]Config [5]Logs
+ sallama 0.2 · up 3h12m · 11434                       [1]Overview [2]Models [3]Requests [4]Config [5]Logs
  GPU0 5070 Ti  ███████████░░░░░  11.2/16 GB  64%  58°C   gemma4:26b (chat, 2 slots, 1 busy)
  GPU1 5060 Ti  ████░░░░░░░░░░░░   4.1/16 GB   3%  41°C   qwen3-embedding:0.6b 📌 · parakeet 📌
  RAM           ██████░░░░░░░░░░  38/128 GB   ctx checkpoints 1.4 GB
@@ -303,9 +303,9 @@ YAML or reading logs. It runs in a terminal, so it also works over SSH.
 
 **Priorities need to know who is asking.** A request's class comes from the
 first rule that matches, in this order:
-1. a header `X-Sallm-Priority: interactive|helper|batch` (sallm can send it;
+1. a header `X-Sallama-Priority: interactive|helper|batch` (sallm can send it;
    most clients cannot);
-2. a rule on the client: header `X-Sallm-Client`, source address, or user
+2. a rule on the client: header `X-Sallama-Client`, source address, or user
    agent (e.g. litellm vs Open WebUI);
 3. a rule on the model (e.g. the embedding model is `batch` unless the request
    says otherwise);
@@ -346,7 +346,7 @@ Each milestone ends with something measurable against the baseline from M0.
     the embedding model ran 41% on CPU. At 32k, gemma4:26b + qwen3.5:0.8b +
     qwen3-embedding all stay 100% on GPU. The real memory use was far
     lower than Ollama's estimate (e4b: 3.6 GB actual, yet it still evicted
-    26b), which is a point for sallm-server's own placement.
+    26b), which is a point for sallama's own placement.
   - [x] pawn `large.yaml` (2026-12-12, uncommitted in parakeet): prompt
     22,528 + output 8,192 (2k spare under 32k), history 11,000, retrieval
     6,000, `history_step_tokens: 3000`. **`helper_model` left unset**: with 2
@@ -360,13 +360,13 @@ Each milestone ends with something measurable against the baseline from M0.
     after switching back to an Ollama model. The new prompt layout applies
     to OpenRouter too, where providers with prefix caching bill reused tokens
     for less.
-- Lesson for sallm-server: context size and slot count must be per model
+- Lesson for sallama: context size and slot count must be per model
   (embeddings need ~8k and 1 slot; chat needs 32–64k and 2+ slots). Ollama
   only has one global setting.
 - [x] `/api/show` calls: not a problem. ~1,000 come from litellm (two
   model-info lookups before each `ollama_chat` call); ~1,800 from a UI that
   listed all 50 models 19 times on 2026-12-10 between 17:00 and 18:00. Each takes
-  1–10 ms and never touches the GPU. sallm-server answers them from its
+  1–10 ms and never touches the GPU. sallama answers them from its
   registry anyway.
 - [~] Speech on GPU: **dropped from M0.** It already used CUDA and hit an OOM
   next to Ollama; moving it back now would bring the crashes back. This is
@@ -374,7 +374,7 @@ Each milestone ends with something measurable against the baseline from M0.
 - [ ] Record numbers: time to first token, prefill time, cache reuse %, model
   loads/day, peak VRAM. These are the targets to beat.
 
-**Decided 2026-12-12: no side-by-side phase.** Build until sallm-server works
+**Decided 2026-12-12: no side-by-side phase.** Build until sallama works
 well, then stop Ollama and run it on port 11434; comparison tests come after.
 Until the cut-over, test only what does not compete with Ollama for GPU
 memory. pawn's chats run on OpenRouter for now, but its memory search still
@@ -382,7 +382,7 @@ calls Ollama for embeddings, so the cut-over needs at least chat-free
 embeddings working (done, below).
 
 **M1 progress (2026-12-12): embeddings work end to end.**
-- Package `src/sallm_server/`: Ollama-layout store, GGUF metadata reader,
+- Package `src/sallama/`: Ollama-layout store, GGUF metadata reader,
   `pull` from registry.ollama.ai (resumable, digest-checked), one
   `llama-server` process per model, load on demand, `keep_alive` unload,
   `/api/{version,tags,show,ps,embed,embeddings,pull,delete}` and
@@ -423,7 +423,7 @@ embeddings working (done, below).
   | setting | reuse | prompt time | wall |
   |---|---|---|---|
   | tuned Ollama (M0) | 86.6% | 1.16 s | 20.9 s |
-  | sallm-server, split over both GPUs | 75.6% | 3.53 s | 22.2 s |
+  | sallama, split over both GPUs | 75.6% | 3.53 s | 22.2 s |
   | + one GPU (CUDA0) | 75.4% | 1.17 s | 13.1 s |
   | + checkpoint every request (default now) | 86.8% | 0.95 s | 16.1 s* |
   | one GPU, separate slots instead | 86.2% | 0.82 s | 13.1 s |
@@ -449,9 +449,9 @@ embeddings working (done, below).
   or system service), then pawn runs on it for a day.
 
 **M1 finished (2026-12-12), except its exit test**
-- *Own engine*: `sallm-server engine install` clones Ollama's llama-server,
+- *Own engine*: `sallama engine install` clones Ollama's llama-server,
   its libraries and the CUDA 13 backend (1.1 GB, shared blocks on btrfs: no
-  extra disk) into `~/.local/share/sallm-server/engine/<name>`, with
+  extra disk) into `~/.local/share/sallama/engine/<name>`, with
   `current` pointing at the one in use (`engine list|use`). Ollama upgrades
   or uninstalls no longer touch it. Decision: keep Ollama's build rather
   than upstream llama.cpp for now: it supports gemma4, qwen3.5/4, the
@@ -466,7 +466,7 @@ embeddings working (done, below).
   draft). Per-model `draft: off`. qwen4:35b-a3b's built-in MTP heads (which
   Ollama used) were slightly slower here (34% accepted): left off.
   gemma4:26b's split moved to 70/30 so the draft fits on GPU0.
-- *Import*: `sudo …/sallm-server import-ollama [models] [--dry-run]` reads
+- *Import*: `sudo …/sallama import-ollama [models] [--dry-run]` reads
   Ollama's store (root only), clones blobs into the user's store (shared
   blocks) and gives them to the user. Not run yet.
 - *Upstream llama.cpp test* (planned below) replaced by: every model used in
@@ -480,19 +480,19 @@ embeddings working (done, below).
 - Registry that reads the Ollama store; Ollama + OpenAI chat and embed APIs;
   streaming pass-through; static config (which model on which GPU).
 - Test every model from §1 on upstream llama.cpp; list those that fail.
-- Exit: pawn runs against sallm-server for a full day with nothing else
+- Exit: pawn runs against sallama for a full day with nothing else
   changed.
 
 **UI-1 progress (2026-12-12): built.**
-- Admin API (`admin.py`) on `$XDG_RUNTIME_DIR/sallm-server.sock`, mode 600;
+- Admin API (`admin.py`) on `$XDG_RUNTIME_DIR/sallama.sock`, mode 600;
   not reachable on the network port. State, models, logs, config; load,
   unload, reload (waits for in-flight requests), set, config reload, pull,
   delete. The UI polls `/admin/state` once a second instead of an event
   stream: simpler, and fast enough.
-- `sallm-server top` (Textual, `[ui]` extra): Overview, Models (edit dialog,
+- `sallama top` (Textual, `[ui]` extra): Overview, Models (edit dialog,
   pull with progress, delete with confirm), Logs. Subcommands `load`,
   `unload`, `reload`, `set`, `config [show|reload]`.
-- Edits go to `~/.config/sallm-server/config.yaml` (default path now) with
+- Edits go to `~/.config/sallama/config.yaml` (default path now) with
   comments kept and a `.bak`; values are checked first. keep_alive applies at
   once; device, context and slots flag the model "settings changed" until
   reloaded. Per-model `keep_alive` added.
@@ -519,7 +519,7 @@ embeddings working (done, below).
   `--tensor-split 75,25` (more on the faster GPU0): 116 tok/s, 5.0 s, set in
   the config. Separate slots, batch 1024 or checkpoint spacing did not move
   generation speed. Re-measure after the cut-over with GPU0 free.
-- Files: `deploy/sallm-server.service` (user service), `deploy/check.sh`,
+- Files: `deploy/sallama.service` (user service), `deploy/check.sh`,
   `deploy/cutover.md`.
 
 **First use after stopping Ollama (2026-12-12)**: qwen4:35b-a3b, then
@@ -536,7 +536,7 @@ errors now show llama-server's error lines, not the log. M2 should place
 models before loading instead of reacting to failures.
 
 **UI-1 (with the cut-over, before M2)**: admin API on the Unix socket;
-`sallm-server top` with Overview, Models and Logs; subcommands `load`,
+`sallama top` with Overview, Models and Logs; subcommands `load`,
 `unload`, `set`, `config show|reload`; edits saved to the YAML. Exit: a
 model can be pulled, configured, loaded and deleted without opening the
 config file, and the Overview matches `nvidia-smi`.
@@ -566,10 +566,10 @@ config file, and the Overview matches `nvidia-smi`.
 - Pins: `pin: true` per model; loaded at start (and again if the engine
   dies), never evicted or unloaded when idle.
 - Cool-down (`cooldown.py`): unloading a chat model saves its busy slots to
-  `/dev/shm/sallm-server-<uid>/<model>/<fingerprint>/` (fingerprint = weights,
+  `/dev/shm/sallama-<uid>/<model>/<fingerprint>/` (fingerprint = weights,
   context, slots, KV flags, draft, engine build); loading it again restores
   them before the first request. 30 min, 16 GB in RAM, the oldest beyond that
-  move to `~/.local/share/sallm-server/parked`. Also on server shutdown, so a
+  move to `~/.local/share/sallama/parked`. Also on server shutdown, so a
   restart keeps the caches. Weights: page-cache share measured with
   `mincore` every 30 s for loaded and warm models (input to the reload cost);
   warm models' weights read back with `posix_fadvise(WILLNEED)` within 48 GB,
@@ -594,10 +594,10 @@ config file, and the Overview matches `nvidia-smi`.
 - *Replay* (`bench/replay.py`): the Ollama journal from 2026-12-10 to
   2026-12-12 15:00, 5,078 requests over 2.6 days (2,026 embed, 2,020 chat,
   1,032 systemone), through the same scheduler code on a virtual clock with
-  sallm-server's settings and measured memory. Ollama: 152 loads (77 of them
+  sallama's settings and measured memory. Ollama: 152 loads (77 of them
   the embedder, reloaded after every idle timeout).
 
-  | sallm-server setting | loads | failed for memory | loads that waited |
+  | sallama setting | loads | failed for memory | loads that waited |
   |---|---|---|---|
   | keep_alive 5m (Ollama's default then) | 125 | 0 | 2 (max 33 s) |
   | defaults (keep_alive 30m) | **85** | 0 | 1 (28 s) |
@@ -613,7 +613,7 @@ config file, and the Overview matches `nvidia-smi`.
   are given the model loaded most recently for their kind; a helper used next
   to a main model counts as one model for both servers. Loads take no time in
   the replay.
-- Suggested: pin the embedder (`sallm-server pin qwen3-embedding:0.6b`).
+- Suggested: pin the embedder (`sallama pin qwen3-embedding:0.6b`).
 
 **UI-2 progress (2026-12-12): built.**
 - Overview: class, queue and oldest wait, requests/min per model; pinned,
@@ -640,7 +640,7 @@ config file, and the Overview matches `nvidia-smi`.
   process. With `--cache-ram 0` idle slots keep their caches, `id_slot` is
   honoured on `/v1/chat/completions`, and save → erase → restore gives the
   cache back (165 of 169 tokens reused).
-- So sallm-server now owns the slots (`scheduler.affinity`, on by default;
+- So sallama now owns the slots (`scheduler.affinity`, on by default;
   chat engines start with `--cache-ram 0`):
   - Session key (`sessions.py`): `X-Session-Id`, else a hash of the system
     prompt + first user message (raw prompts: their first 8k characters),
@@ -676,7 +676,7 @@ config file, and the Overview matches `nvidia-smi`.
   not read it yet: pawn's `large.yaml` hard-codes a 32k budget.
 - **30-turn baseline (2026-12-12, live, gemma4:26b, `bench/cache_bench.py`
   with pawn's large.yaml budgets 22,528 / 11,000, controller call before
-  every answer, results `bench/results/sallm-server_m3_26b_30t.json`):**
+  every answer, results `bench/results/sallama_m3_26b_30t.json`):**
   - Prompt time is flat: 192 ms average on turns 2–10, 208 ms on the last
     10, while the prompt grows from 1.8k to 8.7k tokens. Overall reuse 91.1%.
   - Per turn reuse ≥ 90% from turn 13 on; turns 2–12 are at 80–90%.
@@ -745,7 +745,7 @@ config file, and the Overview matches `nvidia-smi`.
   (`speech.py`): `stt/parakeet-tdt-0.6b-v3`, `stt/whisper-large-v3`,
   `stt/whisper-medium`, `tts/kokoro`, `diarize/nemotron-3`,
   `diarize/sortformer-4spk`, `diarize/pyannote-community-1` (gated),
-  `voiceprint/titanet-large`. `sallm-server pull <name>` fills the cache and
+  `voiceprint/titanet-large`. `sallama pull <name>` fills the cache and
   writes the manifest; the first five used here are pulled.
 - **Workers:** `speech_worker.py`, one process per loaded speech model, run
   with parakeet's Python (`speech.python`, default parakeet's venv) and
@@ -779,21 +779,21 @@ config file, and the Overview matches `nvidia-smi`.
   (same fallback as in-process). Round trip Kokoro -> parakeet transcribes
   its own sentence (one word off: "sallm" -> "Sound"); whisper with
   `language=it` exact.
-- **parakeet side** (branch `sallm-server-speech`, not committed):
+- **parakeet side** (branch `sallama-speech`, not committed):
   `pawn_core/speech_client.py`. With `models.speech_server` set,
   `TranscriptionEngine` (nemo and whisper), `TTSEngine` (Kokoro) and
   `DiarizationEngine` (backend + voiceprint extractor) send the work to
-  sallm-server and load nothing; chunking, timestamps and gallery matching
+  sallama and load nothing; chunking, timestamps and gallery matching
   stay in parakeet. Live against a test instance: chunked parakeet,
   multi-file conversation offsets, whisper, Italian Kokoro and a full
   `diarize()` with voiceprints. 9 new tests; the 7 failing parakeet tests
   fail without this change too. `speech_server` is commented out in
-  pawnai.yaml until sallm-server is restarted with the audio endpoints.
+  pawnai.yaml until sallama is restarted with the audio endpoints.
 - **Left in parakeet:** ~~XTTS and the edge command ASR~~ moved in M4b
   (below); parakeet loads no speech model once `speech_server` is set.
 - **UI-3:** Overview marks speech workers (♪ family · source, no ctx/slots);
   Models lists them as stt/tts/diarize/voiceprint, size "HF cache"; `ps` and
-  `list` show them. 138 sallm-server tests pass (17 new, metrics and show included).
+  `list` show them. 138 sallama tests pass (17 new, metrics and show included).
 
 **M4b (2026-12-13): speech placement by payload, CPU/GPU choice, parallel
 chunks, XTTS and command ASR. Built, not deployed.**
@@ -807,13 +807,13 @@ chunks, XTTS and command ASR. Built, not deployed.**
   (`manager.instance_key`). Each has its own lock, gate, keep_alive and
   measurement; pins hold only the default one; `unload_all` / delete stop
   them all; `ps` and admin state show the instance key.
-- **Device choice:** `device` field (form, JSON, query) or `X-Sallm-Device`
+- **Device choice:** `device` field (form, JSON, query) or `X-Sallama-Device`
   header: `auto` (default), `cpu`, `gpu`, `CUDA0`, `CUDA1`. A model's own
   `device` under `models:` wins; `speech.client_device: false` ignores the
-  client. Replies carry `X-Sallm-Device` (where it ran).
+  client. Replies carry `X-Sallama-Device` (where it ran).
 - **Payload-aware placement** (`manager.speech_options`): uploads are decoded
   once (ffmpeg, 16 kHz mono) so the length is exact. The worker empties
-  PyTorch's cache after each request; sallm-server samples the worker's GPU
+  PyTorch's cache after each request; sallama samples the worker's GPU
   memory (nvidia-smi, every 0.5 s) during it, and keeps (seconds, peak bytes)
   per model (`speech-work.json`, last 20). Need = largest bytes per second
   seen × 1.25, never under a longer request's peak. Order: GPUs where it fits
@@ -843,18 +843,18 @@ chunks, XTTS and command ASR. Built, not deployed.**
 - **XTTS:** `tts/xtts-v2` (resident worker; latents cached per voice), only
   with `speech.accept_licenses: [tts/xtts-v2]` (Coqui CPML). Cloned voices
   via `GET/POST /v1/audio/voices`, `DELETE /v1/audio/voices/{name}`
-  (stored as 24 kHz WAV under `~/.local/share/sallm-server/voices`); `voice`
+  (stored as 24 kHz WAV under `~/.local/share/sallama/voices`); `voice`
   `@Name` for built-in speakers. Long input is cut at sentences (≤ 200
   chars). Live: cloned voice 21.5 s cold (upload included), built-in 0.9 s
   warm for 6.3 s of Italian; both transcribe back correctly.
-- **parakeet** (`sallm-server-speech`): `RemoteXTTS` (same `run` as the
+- **parakeet** (`sallama-speech`): `RemoteXTTS` (same `run` as the
   subprocess worker; uploads a voice once as `name-<hash of samples>`, so a
   re-recorded voice gets a new copy), `EdgeASR` remote path and warm,
-  `models.speech_device` → `X-Sallm-Device`. pawnai.yaml's sm_120 comment was
+  `models.speech_device` → `X-Sallama-Device`. pawnai.yaml's sm_120 comment was
   stale (torch 2.9.1+cu128 has sm_120).
-- **Metrics:** `sallm_speech_placement_total{event=cpu_fallback|oom_retry|
-  split_requests}`, `sallm_speech_chunks_total`. check.sh also forces a CPU
-  transcription. 153 sallm-server tests pass (15 new for M4b); parakeet:
+- **Metrics:** `sallama_speech_placement_total{event=cpu_fallback|oom_retry|
+  split_requests}`, `sallama_speech_chunks_total`. check.sh also forces a CPU
+  transcription. 153 sallama tests pass (15 new for M4b); parakeet:
   1274 pass, the 6 failures predate this work.
 - **Open:** the TUI Requests tab does not show the device yet (the reply
   header and `ps` do). Work memory is learned per model, not per GPU.
@@ -864,11 +864,11 @@ chunks, XTTS and command ASR. Built, not deployed.**
   live with `hf.co/bartowski/SmolLM2-135M-Instruct-GGUF:Q4_K_M`: pulled,
   chatted on a test instance, removed. `pull` takes several names.
 - Speech manifests: see M4.
-- `sallm-server show <model>` (`--json`, `--modelfile`, `--template`,
+- `sallama show <model>` (`--json`, `--modelfile`, `--template`,
   `--system`, `--license`, `--parameters`): kind, architecture, quant,
   trained and served context, capabilities, files, effective settings and
   overrides; for speech models the backend, HF model, worker Python.
-- systemd unit: done in M2 (`deploy/sallm-server-system.service`).
+- systemd unit: done in M2 (`deploy/sallama-system.service`).
 - `GET /metrics` (Prometheus text format, no dependency): requests by
   model/class/outcome, request and queue-wait histograms, prompt / cached /
   generated / restored tokens, generation time, loads, load time, unloads by
@@ -877,7 +877,7 @@ chunks, XTTS and command ASR. Built, not deployed.**
   utilisation / temperature, memory of other processes, RAM.
 - `deploy/monitoring/`: docker compose with Prometheus (90 days) and
   Grafana (anonymous viewer) on 127.0.0.1, host network, dashboard
-  "sallm-server" provisioned (15 panels: requests, failures, cache reuse,
+  "sallama" provisioned (15 panels: requests, failures, cache reuse,
   tokens/s, p95 request time and queue wait, loads and unloads per hour,
   loaded-models timeline, VRAM by model, GPU memory and use, queue, parked
   caches, restored tokens). Verified against a test instance: target up,
@@ -1005,7 +1005,7 @@ Changes in `~/projects/sallm-agent` (uncommitted):
   right after the system prompt; align it with the runtime layout before
   compiling new profiles.
 - `estimate_tokens` (4 characters/token) undercounts Italian and code;
-  use the server's tokenizer endpoint once sallm-server reports it.
+  use the server's tokenizer endpoint once sallama reports it.
 
 ### 9.2 Server tests
 
@@ -1013,7 +1013,7 @@ Changes in `~/projects/sallm-agent` (uncommitted):
   as pure functions; registry parsing of real Ollama manifests.
 - **Replay**: the 2 days of Ollama logs as a request trace through the
   simulator, then through the real server at accelerated speed.
-- **Compatibility**: the same requests sent to Ollama and to sallm-server,
+- **Compatibility**: the same requests sent to Ollama and to sallama,
   compared for format (streaming chunks, `done` fields, embeddings shape,
   tool calls).
 - **Soak**: 24 h of pawn traffic; watch VRAM, RAM, open processes and

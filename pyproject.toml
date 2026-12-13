@@ -1,7 +1,7 @@
 [project]
-name = "sallm-server"
+name = "sallama"
 version = "0.1.0"
-description = "Local model server for this box: LLMs, embeddings and speech on two GPUs, Ollama-compatible API."
+description = "Local model server that owns your GPUs: LLMs, embeddings and speech, with Ollama- and OpenAI-compatible APIs."
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
@@ -14,7 +14,8 @@ dependencies = [
 ]
 
 [project.scripts]
-sallm-server = "sallm_server.cli:main"
+sallama = "sallama.cli:main"
+sallm-server = "sallama.cli:main"  # deprecated alias: the old service unit still runs it
 
 [project.optional-dependencies]
 ui = [
@@ -29,7 +30,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/sallm_server"]
+packages = ["src/sallama"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

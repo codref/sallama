@@ -1,6 +1,6 @@
 """Settings: where models live, how engines start, per-model overrides.
 
-Read from a YAML file (``--config`` or ``$SALLM_SERVER_CONFIG``), then
+Read from a YAML file (``--config`` or ``$SALLAMA_CONFIG``), then
 environment variables, then defaults. Every field has a working default on
 this box, so no file is needed to start.
 """
@@ -49,33 +49,52 @@ def parse_keep_alive(value, default: float) -> float:
     return sign * sum(float(n) * _UNITS[u] for n, u in parts)
 
 
+# The project was called sallm-server until 2026-12-13. Existing installs keep
+# working: a legacy config/data folder is used while the new one does not exist
+# (move it with `mv ~/.local/share/sallm-server ~/.local/share/sallama`), and
+# the old SALLM_SERVER_* variables are read when the SALLAMA_* ones are unset.
+LEGACY_NAME = "sallm-server"
+
+
+def env(name: str) -> str | None:
+    """$SALLAMA_<name>, else the legacy $SALLM_SERVER_<name>."""
+    return os.environ.get(f"SALLAMA_{name}") or os.environ.get(f"SALLM_SERVER_{name}") or None
+
+
+def _new_or_legacy(base: Path) -> Path:
+    new, old = base / "sallama", base / LEGACY_NAME
+    return old if not new.exists() and old.exists() else new
+
+
 def default_config_path() -> Path:
     xdg = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
-    return Path(xdg) / "sallm-server" / "config.yaml"
+    return _new_or_legacy(Path(xdg)) / "config.yaml"
 
 
-SYSTEM_RUN_DIR = Path("/run/sallm-server")  # RuntimeDirectory of the system service
+SYSTEM_RUN_DIR = Path("/run/sallama")  # RuntimeDirectory of the system service
+_LEGACY_RUN_DIR = Path("/run/sallm-server")
 
 
 def _default_socket() -> Path:
     # The system service has no XDG_RUNTIME_DIR; its folder exists while it
     # runs, so server and CLI agree on the socket either way.
-    if SYSTEM_RUN_DIR.is_dir():
-        return SYSTEM_RUN_DIR / "admin.sock"
+    for d in (SYSTEM_RUN_DIR, _LEGACY_RUN_DIR):
+        if d.is_dir():
+            return d / "admin.sock"
     run = os.environ.get("XDG_RUNTIME_DIR")
-    return Path(run) / "sallm-server.sock" if run else _default_home() / "admin.sock"
+    return Path(run) / "sallama.sock" if run else _default_home() / "admin.sock"
 
 
 def _default_home() -> Path:
     xdg = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
-    return Path(xdg) / "sallm-server"
+    return _new_or_legacy(Path(xdg))
 
 
 @dataclass
 class EngineSettings:
     """How to start llama-server."""
 
-    # Default: our pinned copy (`sallm-server engine install`), else Ollama's.
+    # Default: our pinned copy (`sallama engine install`), else Ollama's.
     llama_server: str = str(_OLLAMA_LIB / "llama-server")
     env: dict[str, str] = field(default_factory=lambda: engine_env(_OLLAMA_LIB))
     # Seconds to wait for a model to load before giving up.
@@ -104,7 +123,7 @@ class SpeechSettings:
     # Run a request on the CPU when no GPU has room for it (or it ran out of
     # GPU memory), rather than failing (M4b).
     cpu_fallback: bool = True
-    # Honour the client's ``device`` field / X-Sallm-Device header. A model's
+    # Honour the client's ``device`` field / X-Sallama-Device header. A model's
     # own ``device`` in ``models:`` always wins.
     client_device: bool = True
     # Long transcriptions are cut at silences and run on two workers at once.
@@ -140,7 +159,7 @@ class ModelSettings:
 
 def _default_park_dir() -> Path:
     # tmpfs (half of RAM here): parked prompt caches are written and read at RAM speed.
-    return Path("/dev/shm") / f"sallm-server-{os.getuid()}"
+    return Path("/dev/shm") / f"sallama-{os.getuid()}"
 
 
 @dataclass
@@ -174,7 +193,7 @@ class SchedulerSettings:
     load_wait: float = 60.0
 
 
-# Scheduler knobs that `sallm-server scheduler KEY VALUE` and the UI may change.
+# Scheduler knobs that `sallama scheduler KEY VALUE` and the UI may change.
 SCHEDULER_KEYS = {
     "min_residency": "duration", "cooldown": "duration", "parking": "bool", "park_ram_gb": "gb",
     "page_cache_gb": "gb", "ram_reserve_gb": "gb", "move_to_fit": "bool", "load_wait": "duration",
@@ -237,7 +256,7 @@ class Settings:
     speech: SpeechSettings = field(default_factory=SpeechSettings)
     models: dict[str, ModelSettings] = field(default_factory=dict)
     scheduler: SchedulerSettings = field(default_factory=SchedulerSettings)
-    # Requests' class: header X-Sallm-Priority, else these rules, else the
+    # Requests' class: header X-Sallama-Priority, else these rules, else the
     # model's own priority, else default_priority.
     priority_rules: list[Rule] = field(default_factory=list)
     default_priority: str = "interactive"
@@ -336,9 +355,9 @@ def _scheduler_settings(raw: dict | None) -> SchedulerSettings:
 
 
 def load_settings(path: str | Path | None = None) -> Settings:
-    """``path``, else $SALLM_SERVER_CONFIG, else ~/.config/sallm-server/config.yaml
+    """``path``, else $SALLAMA_CONFIG, else ~/.config/sallama/config.yaml
     (which need not exist: edits create it)."""
-    path = Path(path or os.environ.get("SALLM_SERVER_CONFIG") or default_config_path()).expanduser()
+    path = Path(path or env("CONFIG") or default_config_path()).expanduser()
     raw: dict = {}
     if path.exists():
         raw = yaml.safe_load(path.read_text()) or {}
@@ -352,8 +371,8 @@ def load_settings(path: str | Path | None = None) -> Settings:
     s.keep_alive = parse_keep_alive(raw.get("keep_alive"), s.keep_alive)
     if raw.get("admin_socket"):
         s.admin_socket = Path(raw["admin_socket"]).expanduser()
-    if os.environ.get("SALLM_SERVER_HOME"):
-        s.home = Path(os.environ["SALLM_SERVER_HOME"]).expanduser()
+    if env("HOME"):
+        s.home = Path(env("HOME")).expanduser()
     elif raw.get("home"):
         s.home = Path(raw["home"]).expanduser()
     root = default_root(s.home)
@@ -402,10 +421,10 @@ def load_settings(path: str | Path | None = None) -> Settings:
     if raw.get("big_model_device"):
         s.big_model_device = str(raw["big_model_device"])
 
-    if os.environ.get("SALLM_SERVER_HOME"):
-        s.home = Path(os.environ["SALLM_SERVER_HOME"]).expanduser()
-    if os.environ.get("SALLM_SERVER_HOST"):
-        s.host = os.environ["SALLM_SERVER_HOST"]
-    if os.environ.get("SALLM_SERVER_PORT"):
-        s.port = int(os.environ["SALLM_SERVER_PORT"])
+    if env("HOME"):
+        s.home = Path(env("HOME")).expanduser()
+    if env("HOST"):
+        s.host = env("HOST")
+    if env("PORT"):
+        s.port = int(env("PORT"))
     return s

@@ -150,7 +150,7 @@ def resolve(store: Store, raw_name: str, fam: str, defaults: dict[str, str] | No
         models = installed(store, fam)
         if models:
             return min(models, key=lambda m: _preference(store, m))
-        raise ModelNotFound(f"no {fam} model installed (e.g. sallm-server pull {_example(fam)})")
+        raise ModelNotFound(f"no {fam} model installed (e.g. sallama pull {_example(fam)})")
     raise ModelNotFound(f"{fam} model '{raw}' not found (installed: "
                         f"{', '.join(m.name.display for m in installed(store, fam)) or 'none'})")
 

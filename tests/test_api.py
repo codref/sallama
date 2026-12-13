@@ -6,10 +6,10 @@ import time
 import pytest
 from fastapi.testclient import TestClient
 
-from sallm_server.api import create_app
-from sallm_server.config import ModelSettings, Settings
-from sallm_server.engine import InputTooLong, ModelSpec, build_argv
-from sallm_server.manager import ModelManager, parse_keep_alive
+from sallama.api import create_app
+from sallama.config import ModelSettings, Settings
+from sallama.engine import InputTooLong, ModelSpec, build_argv
+from sallama.manager import ModelManager, parse_keep_alive
 
 from helpers import add_model, model_store
 
@@ -189,7 +189,7 @@ def test_build_argv_embedding(tmp_path):
 
 
 def test_device_env():
-    from sallm_server.engine import device_env
+    from sallama.engine import device_env
 
     assert device_env("CUDA1") == ({"CUDA_DEVICE_ORDER": "PCI_BUS_ID", "CUDA_VISIBLE_DEVICES": "1"}, "CUDA0")
     assert device_env("CUDA0,CUDA1")[1] == "CUDA0,CUDA1"

@@ -1,11 +1,11 @@
-# User service: runs as you, keeps models in ~/.local/share/sallm-server.
+# User service: runs as you, keeps models in ~/.local/share/sallama.
 # Install: see deploy/cutover.md
 [Unit]
-Description=sallm-server: local model server (Ollama-compatible API on 127.0.0.1:11434)
+Description=sallama: local model server (Ollama-compatible API on 127.0.0.1:11434)
 After=network.target
 
 [Service]
-ExecStart=%h/projects/sallm-server/.venv/bin/sallm-server serve
+ExecStart=%h/projects/sallama/.venv/bin/sallama serve
 Restart=on-failure
 RestartSec=3
 # Stop sends SIGTERM to the server, which stops its engines; anything left

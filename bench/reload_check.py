@@ -1,6 +1,6 @@
 """M2 exit check: unload a model mid-conversation, reload, measure reuse of the next turn.
 
-Against the running server (port 11434, admin socket /run/sallm-server/admin.sock):
+Against the running server (port 11434, admin socket /run/sallama/admin.sock):
     uv run python bench/reload_check.py [model]     # default gemma4:26b
 """
 import json, sys, time
@@ -8,7 +8,7 @@ import httpx
 
 MODEL = sys.argv[1] if len(sys.argv) > 1 else "gemma4:26b"
 api = httpx.Client(base_url="http://127.0.0.1:11434", timeout=600)
-admin = httpx.Client(transport=httpx.HTTPTransport(uds="/run/sallm-server/admin.sock"), base_url="http://x", timeout=600)
+admin = httpx.Client(transport=httpx.HTTPTransport(uds="/run/sallama/admin.sock"), base_url="http://x", timeout=600)
 
 facts = " ".join(f"Note {i}: shipment {i} left warehouse {chr(65 + i % 7)} on day {i % 28 + 1} carrying "
                  f"{(i * 37) % 900 + 100} units of part P{(i * 13) % 97}." for i in range(400))
@@ -22,7 +22,7 @@ def turn(q, label):
     t = time.monotonic()
     r = api.post("/v1/chat/completions", json={
         "model": MODEL, "messages": msgs, "max_tokens": 40, "temperature": 0,
-        "reasoning": {"enabled": False}}, headers={"X-Sallm-Client": "m2-reload-check"})
+        "reasoning": {"enabled": False}}, headers={"X-Sallama-Client": "m2-reload-check"})
     r.raise_for_status()
     body = r.json()
     msgs.append({"role": "assistant", "content": body["choices"][0]["message"]["content"]})

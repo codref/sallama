@@ -11,7 +11,7 @@
    count as one: the replay under-counts switching there, for both servers.
 2. Simulation: the same scheduler code the server runs (``choose_victims``,
    placement, memory estimate or measurement, min residency, pins,
-   keep_alive), on a virtual clock, with sallm-server's settings for each
+   keep_alive), on a virtual clock, with sallama's settings for each
    model. Engines are not started; a load takes no time.
 
 Usage:
@@ -31,10 +31,10 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime
 
-from sallm_server.config import load_settings, parse_keep_alive
-from sallm_server.manager import ModelManager
-from sallm_server.scheduler import Resident, choose_victims, devices_of
-from sallm_server.store import Store
+from sallama.config import load_settings, parse_keep_alive
+from sallama.manager import ModelManager
+from sallama.scheduler import Resident, choose_victims, devices_of
+from sallama.store import Store
 
 GIN = re.compile(r"^(\S+) .*\[GIN\] (\S+ - \S+) \| (\d+) \| +([\d.]+)(µs|ms|s|m) \| +(\S+) \| (\w+) +\"([^\"]+)\"")
 LOAD = re.compile(r"^(\S+) \S+ ollama\[(\d+)\]: .*msg=\"starting llama-server\" cmd=\"\S+ --model \S+/blobs/(sha256-[0-9a-f]+)")
@@ -310,7 +310,7 @@ def main() -> int:
     res = simulate(trace, manager, keep_alive=ka, pins=set(args.pin), priority_of=priority_of, totals=totals,
                    others={0: int(args.others_gb * 1e9)}, verbose=args.verbose)
     log = res.pop("log")
-    print("sallm-server (simulated):", json.dumps(res, default=str))
+    print("sallama (simulated):", json.dumps(res, default=str))
     for line in log:
         print("  ", line)
     return 0

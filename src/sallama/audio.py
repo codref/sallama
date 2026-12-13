@@ -14,11 +14,11 @@ Face id it loads (``nvidia/parakeet-tdt-0.6b-v3``) or an OpenAI name
 (``whisper-1``, ``tts-1``): see ``speech.resolve``.
 
 Where it runs (M4b): a ``device`` field (form, JSON or query) or the
-``X-Sallm-Device`` header asks for ``auto`` (default), ``cpu``, ``gpu``,
+``X-Sallama-Device`` header asks for ``auto`` (default), ``cpu``, ``gpu``,
 ``CUDA0`` or ``CUDA1``; a model's own ``device`` in the config wins. With
 ``auto`` the scheduler picks by the audio's length and free GPU memory, and
 a request that runs out of GPU memory is retried on the next placement (the
-CPU last, with ``speech.cpu_fallback``). The reply's ``X-Sallm-Device``
+CPU last, with ``speech.cpu_fallback``). The reply's ``X-Sallama-Device``
 header says where it ran. Long transcriptions are cut at silences and run
 on a worker per GPU at once (``speech.split``).
 """
@@ -138,7 +138,7 @@ def add_routes(app: FastAPI, settings: Settings, store: Store, manager: ModelMan
             return speech.normalize_device(own.device)
         if not settings.speech.client_device:
             return "auto"
-        raw = value or request.query_params.get("device") or request.headers.get("X-Sallm-Device")
+        raw = value or request.query_params.get("device") or request.headers.get("X-Sallama-Device") or request.headers.get("X-Sallm-Device")
         try:
             return speech.normalize_device(str(raw) if raw else None)
         except ValueError as exc:
@@ -230,7 +230,7 @@ def add_routes(app: FastAPI, settings: Settings, store: Store, manager: ModelMan
         raise last or OutOfMemory(f"{name}: no device to run on")
 
     def tagged(resp: Response, where: str) -> Response:
-        resp.headers["X-Sallm-Device"] = where
+        resp.headers["X-Sallama-Device"] = where
         return resp
 
     async def upload(request: Request):

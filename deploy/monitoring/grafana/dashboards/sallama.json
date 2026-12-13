@@ -1,8 +1,8 @@
 {
- "uid": "sallm-server",
- "title": "sallm-server",
+ "uid": "sallama",
+ "title": "sallama",
  "tags": [
-  "sallm"
+  "sallama"
  ],
  "timezone": "browser",
  "schemaVersion": 39,
@@ -20,7 +20,7 @@
    "description": "",
    "datasource": {
     "type": "prometheus",
-    "uid": "sallm-prom"
+    "uid": "sallama-prom"
    },
    "gridPos": {
     "x": 0,
@@ -32,9 +32,9 @@
     {
      "datasource": {
       "type": "prometheus",
-      "uid": "sallm-prom"
+      "uid": "sallama-prom"
      },
-     "expr": "sum by (model) (rate(sallm_requests_total[$__rate_interval]))",
+     "expr": "sum by (model) (rate(sallama_requests_total[$__rate_interval]))",
      "legendFormat": "{{model}}",
      "refId": "A"
     }
@@ -75,7 +75,7 @@
    "description": "",
    "datasource": {
     "type": "prometheus",
-    "uid": "sallm-prom"
+    "uid": "sallama-prom"
    },
    "gridPos": {
     "x": 12,
@@ -87,9 +87,9 @@
     {
      "datasource": {
       "type": "prometheus",
-      "uid": "sallm-prom"
+      "uid": "sallama-prom"
      },
-     "expr": "sum by (model) (rate(sallm_requests_total{status=\"error\"}[$__rate_interval]))",
+     "expr": "sum by (model) (rate(sallama_requests_total{status=\"error\"}[$__rate_interval]))",
      "legendFormat": "{{model}}",
      "refId": "A"
     }
@@ -130,7 +130,7 @@
    "description": "Share of prompt tokens served from the cache (llama-server cache_n), over 15 minutes.",
    "datasource": {
     "type": "prometheus",
-    "uid": "sallm-prom"
+    "uid": "sallama-prom"
    },
    "gridPos": {
     "x": 0,
@@ -142,9 +142,9 @@
     {
      "datasource": {
       "type": "prometheus",
-      "uid": "sallm-prom"
+      "uid": "sallama-prom"
      },
-     "expr": "100 * sum by (model) (rate(sallm_cached_tokens_total[15m])) / sum by (model) (rate(sallm_cache_reported_prompt_tokens_total[15m]))",
+     "expr": "100 * sum by (model) (rate(sallama_cached_tokens_total[15m])) / sum by (model) (rate(sallama_cache_reported_prompt_tokens_total[15m]))",
      "legendFormat": "{{model}}",
      "refId": "A"
     }
@@ -187,7 +187,7 @@
    "description": "Tokens per second while generating.",
    "datasource": {
     "type": "prometheus",
-    "uid": "sallm-prom"
+    "uid": "sallama-prom"
    },
    "gridPos": {
     "x": 12,
@@ -199,9 +199,9 @@
     {
      "datasource": {
       "type": "prometheus",
-      "uid": "sallm-prom"
+      "uid": "sallama-prom"
      },
-     "expr": "sum by (model) (rate(sallm_generated_tokens_total[$__rate_interval])) / sum by (model) (rate(sallm_generation_seconds_total[$__rate_interval]))",
+     "expr": "sum by (model) (rate(sallama_generated_tokens_total[$__rate_interval])) / sum by (model) (rate(sallama_generation_seconds_total[$__rate_interval]))",
      "legendFormat": "{{model}}",
      "refId": "A"
     }
@@ -242,7 +242,7 @@
    "description": "",
    "datasource": {
     "type": "prometheus",
-    "uid": "sallm-prom"
+    "uid": "sallama-prom"
    },
    "gridPos": {
     "x": 0,
@@ -254,9 +254,9 @@
     {
      "datasource": {
       "type": "prometheus",
-      "uid": "sallm-prom"
+      "uid": "sallama-prom"
      },
-     "expr": "histogram_quantile(0.95, sum by (le, model) (rate(sallm_request_duration_seconds_bucket[$__rate_interval])))",
+     "expr": "histogram_quantile(0.95, sum by (le, model) (rate(sallama_request_duration_seconds_bucket[$__rate_interval])))",
      "legendFormat": "{{model}}",
      "refId": "A"
     }
@@ -297,7 +297,7 @@
    "description": "",
    "datasource": {
     "type": "prometheus",
-    "uid": "sallm-prom"
+    "uid": "sallama-prom"
    },
    "gridPos": {
     "x": 12,
@@ -309,9 +309,9 @@
     {
      "datasource": {
       "type": "prometheus",
-      "uid": "sallm-prom"
+      "uid": "sallama-prom"
      },
-     "expr": "histogram_quantile(0.95, sum by (le, model) (rate(sallm_queue_wait_seconds_bucket[$__rate_interval])))",
+     "expr": "histogram_quantile(0.95, sum by (le, model) (rate(sallama_queue_wait_seconds_bucket[$__rate_interval])))",
      "legendFormat": "{{model}}",
      "refId": "A"
     }
@@ -352,7 +352,7 @@
    "description": "Ollama did 85 loads in 2 days (M0); M2 exit asks for fewer.",
    "datasource": {
     "type": "prometheus",
-    "uid": "sallm-prom"
+    "uid": "sallama-prom"
    },
    "gridPos": {
     "x": 0,
@@ -364,9 +364,9 @@
     {
      "datasource": {
       "type": "prometheus",
-      "uid": "sallm-prom"
+      "uid": "sallama-prom"
      },
-     "expr": "sum by (model) (increase(sallm_model_loads_total[1h]))",
+     "expr": "sum by (model) (increase(sallama_model_loads_total[1h]))",
      "legendFormat": "{{model}}",
      "refId": "A"
     }
@@ -407,7 +407,7 @@
    "description": "",
    "datasource": {
     "type": "prometheus",
-    "uid": "sallm-prom"
+    "uid": "sallama-prom"
    },
    "gridPos": {
     "x": 12,
@@ -419,9 +419,9 @@
     {
      "datasource": {
       "type": "prometheus",
-      "uid": "sallm-prom"
+      "uid": "sallama-prom"
      },
-     "expr": "sum by (model, reason) (increase(sallm_model_unloads_total[1h]))",
+     "expr": "sum by (model, reason) (increase(sallama_model_unloads_total[1h]))",
      "legendFormat": "{{model}} {{reason}}",
      "refId": "A"
     }
@@ -462,7 +462,7 @@
    "description": "",
    "datasource": {
     "type": "prometheus",
-    "uid": "sallm-prom"
+    "uid": "sallama-prom"
    },
    "gridPos": {
     "x": 0,
@@ -474,9 +474,9 @@
     {
      "datasource": {
       "type": "prometheus",
-      "uid": "sallm-prom"
+      "uid": "sallama-prom"
      },
-     "expr": "max by (model) (sallm_model_loaded)",
+     "expr": "max by (model) (sallama_model_loaded)",
      "legendFormat": "{{model}}",
      "refId": "A"
     }
@@ -515,7 +515,7 @@
    "description": "",
    "datasource": {
     "type": "prometheus",
-    "uid": "sallm-prom"
+    "uid": "sallama-prom"
    },
    "gridPos": {
     "x": 0,
@@ -527,18 +527,18 @@
     {
      "datasource": {
       "type": "prometheus",
-      "uid": "sallm-prom"
+      "uid": "sallama-prom"
      },
-     "expr": "sum by (model) (sallm_model_vram_bytes)",
+     "expr": "sum by (model) (sallama_model_vram_bytes)",
      "legendFormat": "{{model}}",
      "refId": "A"
     },
     {
      "datasource": {
       "type": "prometheus",
-      "uid": "sallm-prom"
+      "uid": "sallama-prom"
      },
-     "expr": "sum(sallm_gpu_other_memory_bytes)",
+     "expr": "sum(sallama_gpu_other_memory_bytes)",
      "legendFormat": "other processes",
      "refId": "B"
     }
@@ -579,7 +579,7 @@
    "description": "",
    "datasource": {
     "type": "prometheus",
-    "uid": "sallm-prom"
+    "uid": "sallama-prom"
    },
    "gridPos": {
     "x": 12,
@@ -591,18 +591,18 @@
     {
      "datasource": {
       "type": "prometheus",
-      "uid": "sallm-prom"
+      "uid": "sallama-prom"
      },
-     "expr": "sallm_gpu_memory_used_bytes",
+     "expr": "sallama_gpu_memory_used_bytes",
      "legendFormat": "GPU{{gpu}} used",
      "refId": "A"
     },
     {
      "datasource": {
       "type": "prometheus",
-      "uid": "sallm-prom"
+      "uid": "sallama-prom"
      },
-     "expr": "sallm_gpu_memory_total_bytes",
+     "expr": "sallama_gpu_memory_total_bytes",
      "legendFormat": "GPU{{gpu}} total",
      "refId": "B"
     }
@@ -643,7 +643,7 @@
    "description": "",
    "datasource": {
     "type": "prometheus",
-    "uid": "sallm-prom"
+    "uid": "sallama-prom"
    },
    "gridPos": {
     "x": 0,
@@ -655,9 +655,9 @@
     {
      "datasource": {
       "type": "prometheus",
-      "uid": "sallm-prom"
+      "uid": "sallama-prom"
      },
-     "expr": "sallm_gpu_utilization_ratio",
+     "expr": "sallama_gpu_utilization_ratio",
      "legendFormat": "GPU{{gpu}}",
      "refId": "A"
     }
@@ -700,7 +700,7 @@
    "description": "",
    "datasource": {
     "type": "prometheus",
-    "uid": "sallm-prom"
+    "uid": "sallama-prom"
    },
    "gridPos": {
     "x": 12,
@@ -712,9 +712,9 @@
     {
      "datasource": {
       "type": "prometheus",
-      "uid": "sallm-prom"
+      "uid": "sallama-prom"
      },
-     "expr": "sum by (model) (sallm_model_queue_length)",
+     "expr": "sum by (model) (sallama_model_queue_length)",
      "legendFormat": "{{model}}",
      "refId": "A"
     }
@@ -755,7 +755,7 @@
    "description": "",
    "datasource": {
     "type": "prometheus",
-    "uid": "sallm-prom"
+    "uid": "sallama-prom"
    },
    "gridPos": {
     "x": 0,
@@ -767,9 +767,9 @@
     {
      "datasource": {
       "type": "prometheus",
-      "uid": "sallm-prom"
+      "uid": "sallama-prom"
      },
-     "expr": "sum by (model) (sallm_parked_bytes)",
+     "expr": "sum by (model) (sallama_parked_bytes)",
      "legendFormat": "{{model}}",
      "refId": "A"
     }
@@ -810,7 +810,7 @@
    "description": "",
    "datasource": {
     "type": "prometheus",
-    "uid": "sallm-prom"
+    "uid": "sallama-prom"
    },
    "gridPos": {
     "x": 12,
@@ -822,9 +822,9 @@
     {
      "datasource": {
       "type": "prometheus",
-      "uid": "sallm-prom"
+      "uid": "sallama-prom"
      },
-     "expr": "60 * sum by (model) (rate(sallm_restored_tokens_total[$__rate_interval]))",
+     "expr": "60 * sum by (model) (rate(sallama_restored_tokens_total[$__rate_interval]))",
      "legendFormat": "{{model}}",
      "refId": "A"
     }

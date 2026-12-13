@@ -3,7 +3,7 @@
 Ollama's store (``/usr/share/ollama/.ollama/models``) has the same layout as
 ours, but belongs to the ``ollama`` user (mode 700), so this runs as root:
 
-    sudo ~/projects/sallm-server/.venv/bin/sallm-server import-ollama
+    sudo ~/projects/sallama/.venv/bin/sallama import-ollama
 
 Blobs are cloned (FICLONE): on btrfs (this box) the copy shares the blocks
 instead of writing them again: no extra disk, and the copies stay

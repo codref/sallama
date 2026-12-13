@@ -99,7 +99,7 @@ class Activity:
 
 @dataclass
 class SlotState:
-    """What sallm-server knows of one llama-server slot."""
+    """What sallama knows of one llama-server slot."""
 
     owner: str = ""  # session key of the conversation whose cache it holds
     prefix: str = ""  # its system-prompt hash
