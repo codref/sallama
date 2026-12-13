@@ -4,9 +4,10 @@ Local model server for this box: owns both GPUs and serves models over an
 Ollama-compatible API (`/api/*`) and an OpenAI-compatible one (`/v1/*`).
 See [PLAN.md](PLAN.md) for the design and milestones.
 
-Status: embeddings and chat work (Ollama and OpenAI APIs), with a terminal UI
-and a scheduler (priorities, eviction, pins, parked prompt caches); speech is
-still to come. Running it in place of Ollama:
+Status: embeddings, chat and speech (transcription, text-to-speech,
+diarization, voiceprints) work, with a terminal UI, a scheduler (priorities,
+eviction, pins, parked prompt caches, session affinity) and Prometheus
+metrics. Running it in place of Ollama:
 [deploy/cutover.md](deploy/cutover.md).
 
 ## Use
@@ -25,7 +26,58 @@ curl -s localhost:11435/api/embed -d '{"model":"qwen3-embedding:0.6b","input":["
 curl -s localhost:11435/api/chat -d '{"model":"gemma4:e4b-it-qat","stream":false,"messages":[{"role":"user","content":"hi"}]}'
 ```
 
-Other commands: `list`, `rm <model>`, `ps`.
+Other commands: `list`, `show <model>`, `rm <model>`, `ps`. `pull` also takes
+`hf.co/org/repo:quant` (GGUF on Hugging Face) and speech models.
+
+## Speech
+
+Speech models run in worker processes with the Python of an environment that
+has torch, NeMo, faster-whisper and kokoro, and parakeet's `pawn_core` /
+`pawn_diarize` (default: `~/projects/parakeet/.venv/bin/python`; setting
+`speech.python`). The scheduler places and evicts them like the LLMs
+(default GPU1, 10 minutes idle, class `speech`).
+
+```bash
+uv run sallm-server pull stt/parakeet-tdt-0.6b-v3 tts/kokoro diarize/nemotron-3 voiceprint/titanet-large
+curl -s localhost:11435/v1/audio/transcriptions -F file=@talk.mp3 -F model=whisper-1 -F response_format=verbose_json
+curl -s localhost:11435/v1/audio/speech -H 'content-type: application/json' \
+  -d '{"model":"tts-1","input":"Hello there","voice":"af_heart"}' -o hello.mp3
+curl -s localhost:11435/v1/audio/diarize -F file=@talk.mp3
+```
+
+Also `stt/whisper-large-v3`, `stt/whisper-medium`, `diarize/sortformer-4spk`,
+`diarize/pyannote-community-1` (gated: `speech.env.HF_TOKEN`). `model` may be
+the store name, the Hugging Face id it loads, or `whisper-1` / `tts-1`.
+
+**Where it runs.** By default the scheduler picks per request from the
+audio's length and free GPU memory, learned from earlier requests, with the
+CPU as the last resort (`speech.cpu_fallback`). A request that runs out of
+GPU memory is retried on the next placement. A client can choose with a
+`device` field or the `X-Sallm-Device` header (`auto`, `cpu`, `gpu`, `CUDA0`,
+`CUDA1`); a model's own `device` in the config wins. The reply's
+`X-Sallm-Device` says where it ran. Transcriptions of 10 minutes or more are
+cut at silences into 5-minute pieces and run on a worker per GPU with room
+(`speech.split`).
+
+```bash
+curl -s localhost:11435/v1/audio/diarize -F file=@talk.mp3 -H 'X-Sallm-Device: cpu'
+```
+
+**Voice commands:** `stt/faster-whisper-{tiny,base,small,medium}` take
+`prompt`, `language`, `languages=it,en` (pick among these) and `prompts`
+(JSON per language). **XTTS:** `tts/xtts-v2` needs
+`speech.accept_licenses: [tts/xtts-v2]` (Coqui Public Model License,
+non-commercial). Cloned voices go to `POST /v1/audio/voices` (`name`,
+`files`); then `"voice": "davide"`, or `"@Ana Florence"` for a built-in
+speaker.
+
+## Metrics
+
+`GET /metrics` (Prometheus): requests, latency and queue-wait histograms,
+cache reuse, tokens, loads and evictions, VRAM per model, GPU and RAM. A
+Prometheus + Grafana stack with a ready dashboard:
+`docker compose -f deploy/monitoring/docker-compose.yml up -d`, then
+http://127.0.0.1:3000.
 
 ## Monitor and manage
 

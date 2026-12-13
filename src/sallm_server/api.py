@@ -6,6 +6,7 @@ through almost unchanged, Ollama's chat and generate are translated (chat.py).
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import contextlib
 import json
@@ -17,10 +18,10 @@ from datetime import datetime, timezone
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 
-from . import __version__, chat, gguf, sessions
+from . import __version__, audio, chat, gguf, metrics, sessions, speech
 from .config import Settings, load_settings
 from .engine import EngineError, InputTooLong, UpstreamError
-from .gpu import vram_by_pid
+from .gpu import ram_status, vram_by_pid
 from .manager import ModelManager
 from .names import ModelName
 from .pull import pull
@@ -399,6 +400,13 @@ def create_app(
     async def root():
         return PlainTextResponse("sallm-server is running")
 
+    @app.get("/metrics")
+    async def prometheus():
+        gpus = await asyncio.to_thread(manager._gpu_reader)
+        ram = await asyncio.to_thread(ram_status)
+        return PlainTextResponse(metrics.render(manager, gpus, ram),
+                                 media_type="text/plain; version=0.0.4; charset=utf-8")
+
     @app.get("/api/version")
     async def version():
         return {"version": __version__}
@@ -412,6 +420,16 @@ def create_app(
     async def show(request: Request):
         body = await _json(request)
         model = store.get(_name_from(body))
+        if speech.is_speech(model):
+            cfg = speech.config(store, model)
+            return {
+                "license": "", "modelfile": "", "parameters": "", "template": "", "system": "",
+                "details": _details(store, model),
+                "model_info": {"speech.family": cfg.get("family"), "speech.backend": cfg.get("backend"),
+                               "speech.model": cfg.get("model")},
+                "capabilities": [cfg.get("family")],
+                "modified_at": _iso(model.modified),
+            }
         meta = manager.metadata(model)
         kind = manager.kind(model)
         params = store.params(model)
@@ -450,7 +468,8 @@ def create_app(
         for loaded in manager.running():
             expires = loaded.expires_at
             out.append({
-                "name": loaded.model.name.display,
+                # An extra speech instance shows as model@device; "model" stays the model.
+                "name": loaded.key,
                 "model": loaded.model.name.display,
                 "size": loaded.model.size,
                 "digest": loaded.model.manifest_digest.split(":", 1)[1],
@@ -490,7 +509,7 @@ def create_app(
 
         async def events():
             try:
-                async for event in pull(store, name, registry=settings.registry):
+                async for event in pull(store, name, registry=settings.registry, speech_settings=settings.speech):
                     yield json.dumps(event) + "\n"
             except Exception as exc:  # report in the stream, as Ollama does
                 yield json.dumps({"error": str(exc)}) + "\n"
@@ -509,7 +528,7 @@ def create_app(
         body = await _json(request)
         name = _name_from(body)
         model = store.get(name)
-        await manager.unload(model.name.display)
+        await manager.unload_all(model.name.display)
         store.delete(model.name)
         return {}
 
@@ -604,6 +623,8 @@ def create_app(
             "model": name,
             "usage": {"prompt_tokens": result["prompt_eval_count"], "total_tokens": result["prompt_eval_count"]},
         }
+
+    audio.add_routes(app, settings, store, manager)  # before the /v1/{rest} catch-all
 
     async def v1_passthrough(request: Request, path: str):
         body = await _json(request)

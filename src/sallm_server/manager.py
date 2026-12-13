@@ -18,6 +18,11 @@
   conversation's cache is restored when it comes back; idle slots are parked
   and erased when the shared KV pool would not hold the next request.
 - keep_alive per model or request, as Ollama does.
+- Speech (M4b): a speech model may run as several instances, one per
+  placement (``stt/parakeet-tdt-0.6b-v3`` on its default GPU, ``…@cpu``,
+  ``…@CUDA0``). ``speech_options`` orders the placements for one request by
+  the GPU memory it will need (measured per second of audio) and what is
+  free now; the caller tries them in order, on to the next on out-of-memory.
 """
 
 from __future__ import annotations
@@ -34,7 +39,7 @@ from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from . import gguf
+from . import gguf, speech
 from .config import Settings, parse_keep_alive  # noqa: F401 (re-exported)
 from .cooldown import Parking, resident_fraction, warm
 from .engine import LlamaServer, ModelSpec, OutOfMemory
@@ -54,6 +59,20 @@ SAFETY = 256 * 2**20  # per GPU, kept free beyond the estimate
 PREFILL_S_PER_TOKEN = 0.0002  # rebuilding a lost prompt cache (gemma4:26b: 28k tokens ≈ 4.7 s)
 DISK_BYTES_S = 2.5e9  # reading weights that left the page cache
 SPILL_SHARE = 0.8  # of a card, for a model that spills to RAM anyway
+WORK_SAMPLES = 20  # speech: recent (seconds, bytes) kept per model
+WORK_MARGIN = 1.25  # speech: on top of the largest measured bytes per second
+
+
+def instance_key(name: str, placement: str | None) -> str:
+    """``name`` for the default placement, ``name@cpu`` / ``name@CUDA1`` otherwise."""
+    return f"{name}@{placement}" if placement else name
+
+
+def split_key(key: str) -> tuple[str, str | None]:
+    name, sep, placement = key.rpartition("@")
+    if sep and (placement == "cpu" or (placement.startswith("CUDA") and placement[4:].isdigit())):
+        return name, placement
+    return key, None
 
 
 @dataclass
@@ -105,6 +124,15 @@ class Loaded:
     restores: int = 0  # conversations whose parked cache came back
 
     @property
+    def key(self) -> str:
+        """``self.spec.name``: the model name, plus ``@placement`` for an extra speech instance."""
+        return self.spec.name
+
+    @property
+    def extra_instance(self) -> bool:
+        return self.spec.name != self.model.name.display
+
+    @property
     def expires_at(self) -> float | None:
         if self.keep_alive < 0:
             return None
@@ -139,9 +167,7 @@ class ModelManager:
     ):
         self.settings = settings
         self.store = store
-        self._engine_factory = engine_factory or (
-            lambda spec: LlamaServer(spec, settings.engine, settings.logs_dir)
-        )
+        self._engine_factory = engine_factory or self._default_engine
         self._gpu_reader = gpu_reader or gpu_status
         self._loaded: dict[str, Loaded] = {}
         self._locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
@@ -162,10 +188,22 @@ class ModelManager:
         self.parking = Parking(settings.scheduler.park_dir, settings.home / "parked")
         self._measured_path = settings.home / "measured.json"
         self.measured: dict[str, dict[int, int]] = self._read_measured()
+        self._work_path = settings.home / "speech-work.json"
+        self.work: dict[str, list[list[float]]] = self._read_work()
+        # Speech placement events since start (metrics): runs on the CPU
+        # instead of a GPU, retries after out-of-memory, split transcriptions.
+        self.speech_counters: dict[str, int] = defaultdict(int)
+
+    def _default_engine(self, spec: ModelSpec):
+        if spec.kind in speech.FAMILIES:
+            return speech.SpeechWorker(spec, self.settings, self.settings.logs_dir)
+        return LlamaServer(spec, self.settings.engine, self.settings.logs_dir)
 
     # ── metadata ─────────────────────────────────────────────────────────
     def metadata(self, model: Model) -> dict:
         """GGUF metadata of the model's weights, cached by digest."""
+        if speech.is_speech(model):
+            return {}
         path = self.store.weights_path(model)  # named by digest, so a stable key
         key = str(path)
         if key not in self._meta:
@@ -173,6 +211,9 @@ class ModelManager:
         return self._meta[key]
 
     def kind(self, model: Model) -> str:
+        """embedding, completion, or a speech family (stt, tts, diarize, voiceprint)."""
+        if speech.is_speech(model):
+            return speech.family(self.store, model)
         return "embedding" if gguf.is_embedding_model(self.metadata(model)) else "completion"
 
     def model_settings(self, model: Model):
@@ -184,12 +225,18 @@ class ModelManager:
         except Exception:
             return False
 
+    def is_pinned(self, loaded: Loaded) -> bool:
+        """Pins hold the default instance; extra speech instances come and go."""
+        return not loaded.extra_instance and self.pinned(loaded.model)
+
     def _engine_id(self) -> str:
         return os.path.realpath(self.settings.engine.llama_server)
 
     def spec(self, model: Model) -> ModelSpec:
-        meta = self.metadata(model)
         kind = self.kind(model)
+        if kind in speech.FAMILIES:
+            return speech.spec_for(self.store, model, self.settings.model_settings(model.name.display, kind))
+        meta = self.metadata(model)
         ms = self.settings.model_settings(model.name.display, kind)
         trained = int(gguf.arch_value(meta, "context_length") or 0) or 4096
         ctx = min(ms.ctx_size or trained, trained)
@@ -221,6 +268,8 @@ class ModelManager:
         return (loaded.spec if loaded is not None else self.spec(model)).ctx_per_slot
 
     def weight_files(self, model: Model) -> list[Path]:
+        if speech.is_speech(model):
+            return []  # in the Hugging Face cache, not ours to warm
         files = [self.store.weights_path(model)]
         for extra in (self.store.projector_path(model), self.store.draft_path(model)):
             if extra is not None:
@@ -261,6 +310,10 @@ class ModelManager:
         measured = self.measured.get(key)
         if measured:
             return dict(measured)
+        if spec.kind in speech.FAMILIES:
+            if (spec.device or "").lower() == "cpu":
+                return {}
+            return {d: speech.vram_guess(self.store, model) for d in devices_of(spec.device, len(gpus) or 2)}
         # Measured on another single GPU: the same bytes on this one. (gemma4
         # e2b/e4b keep per-layer embeddings in RAM: the formula says 7.5 GB,
         # e4b really takes 4.8 GB.)
@@ -303,6 +356,112 @@ class ModelManager:
             self.measured[self._measure_key(spec)] = used
             await asyncio.to_thread(self._write_measured)
 
+    # ── speech: memory for the work itself (M4b) ─────────────────────────
+    def _read_work(self) -> dict[str, list[list[float]]]:
+        try:
+            raw = json.loads(self._work_path.read_text())
+            return {str(k): [[float(a), float(b)] for a, b in v][-WORK_SAMPLES:] for k, v in raw.items()}
+        except (OSError, ValueError, TypeError, AttributeError):
+            return {}
+
+    def _write_work(self) -> None:
+        try:
+            self._work_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._work_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self.work))
+            os.replace(tmp, self._work_path)
+        except OSError as exc:
+            log.warning("cannot save speech work memory: %s", exc)
+
+    def record_work(self, name: str, seconds: float, work_bytes: int) -> None:
+        """GPU memory one speech request took beyond the weights (peak), for ``seconds`` of audio."""
+        if seconds <= 0 or work_bytes <= 0:
+            return
+        samples = self.work.setdefault(name, [])
+        samples.append([round(seconds, 2), int(work_bytes)])
+        del samples[:-WORK_SAMPLES]
+        self._write_work()
+
+    def work_need(self, name: str, seconds: float) -> int | None:
+        """Bytes a request of ``seconds`` will need on the GPU beyond the
+        weights: the largest bytes per second seen (plus a margin), never
+        less than what a request at least as long took. None before any
+        measurement."""
+        samples = self.work.get(name)
+        if not samples or seconds <= 0:
+            return None
+        rate = max(b / max(s, 1.0) for s, b in samples)
+        floor = max((b for s, b in samples if s <= seconds), default=0)
+        return int(max(rate * seconds * WORK_MARGIN, floor))
+
+    def speech_device_of(self, model: Model) -> str | None:
+        """Where the default instance runs (or would run)."""
+        loaded = self._loaded.get(model.name.display)
+        return loaded.spec.device if loaded is not None else self.spec(model).device
+
+    async def speech_options(self, model: Model, seconds: float, requested: str = "auto",
+                             priority: str = "speech", only_fitting: bool = False) -> list[str | None]:
+        """Placements to try for one speech request, best first: None is the
+        default instance, else "cpu" / "CUDA<n>".
+
+        ``requested``: "cpu" or "CUDA<n>" is the only option; "gpu" keeps to
+        GPUs; "auto" adds the CPU last when ``speech.cpu_fallback`` is on.
+        GPUs where the work fits in free memory now come first (the default
+        GPU before others); then the default GPU after unloading lower-class
+        models that are in the way; then the other GPUs anyway.
+        ``only_fitting``: just the GPUs where it fits now, unloading nothing
+        (extra workers for a split transcription).
+        """
+        name = model.name.display
+        if requested not in ("auto", "gpu"):
+            return [self._instance_placement(model, requested)]
+        cpu_ok = requested == "auto" and self.settings.speech.cpu_fallback
+        default_dev = self.speech_device_of(model)
+        default_is_cpu = (default_dev or "").lower() == "cpu"
+        gpus = await asyncio.to_thread(self._gpu_reader)
+        indices = [g["index"] for g in gpus] or [0, 1]
+        order = devices_of(None if default_is_cpu else default_dev, len(indices))[:1]
+        order += [i for i in indices if i not in order]
+
+        def placement_of(i: int) -> str | None:
+            return self._instance_placement(model, f"CUDA{i}")
+
+        tail = [None] if default_is_cpu and cpu_ok else (["cpu"] if cpu_ok else [])
+        need = self.work_need(name, seconds)
+        if only_fitting:
+            need = need or 0
+        if need is None or not gpus:
+            return [placement_of(i) for i in order] + tail
+        free = {g["index"]: g["total"] - g["used"] - SAFETY for g in gpus}
+        fits, rest = [], []
+        for i in order:
+            placement = placement_of(i)
+            loaded = self._loaded.get(instance_key(name, placement))
+            weights = 0
+            if loaded is None:
+                weights = self.estimate(model, self.instance_spec(model, f"CUDA{i}"), gpus).get(i, 0)
+            (fits if free.get(i, 0) >= need + weights else rest).append((i, placement, weights))
+        options: list[str | None] = [p for _, p, _ in fits]
+        if only_fitting:
+            return options
+        # No GPU has room: unload what is in the way on the best one, if allowed.
+        for i, placement, weights in ([] if fits else rest[:1]):
+            residents = self.residents(gpus, exclude=instance_key(name, placement))
+            choice = choose_victims({i: need + weights}, free, residents, time.time(), priority=priority,
+                                    min_residency=self.settings.scheduler.min_residency)
+            if choice.enough:
+                for victim in choice.victims:
+                    log.info("unloading %s: %s needs %.1f GB on GPU %d for %.0f s of audio",
+                             victim, name, need / 1e9, i, seconds)
+                    await self.unload(victim, f"evicted for {name}")
+                options.append(placement)
+        if not options and cpu_ok:
+            log.info("%s: %.0f s of audio needs %.1f GB, no GPU has it free; running on the CPU",
+                     name, seconds, need / 1e9)
+        options += tail
+        options += [p for _, p, _ in rest if p not in options]
+        return list(dict.fromkeys(options))
+
     def vram_of(self, loaded: Loaded, gpus: list[dict]) -> dict[int, int]:
         pid = getattr(loaded.engine, "pid", None)
         used = {g["index"]: g["pids"][pid] for g in gpus if pid and pid in g.get("pids", {})}
@@ -329,7 +488,7 @@ class ModelManager:
             out.append(Resident(
                 name=key, vram=self.vram_of(item, gpus), loaded_at=item.engine.loaded_at or now,
                 last_used=item.last_used, rate=act.rate_at(now), top_priority=act.top_at_now(now),
-                reload_seconds=self.reload_seconds(key, item), pinned=self.pinned(item.model),
+                reload_seconds=self.reload_seconds(key, item), pinned=self.is_pinned(item),
                 busy=bool(item.inflight or item.waiting or self._locks[key].locked() or key in self.unloading),
             ))
         return out
@@ -380,21 +539,27 @@ class ModelManager:
         """(since, class) of requests waiting for this model: to load or for a slot."""
         return list(self._pending.get(key, []))
 
-    async def _ensure_loaded(self, model: Model, priority: str) -> Loaded:
-        """Caller holds the model's lock."""
-        key = model.name.display
+    def instance_spec(self, model: Model, placement: str | None) -> ModelSpec:
+        spec = self.spec(model)
+        if placement:
+            spec = replace(spec, name=instance_key(spec.name, placement), device=placement)
+        return spec
+
+    async def _ensure_loaded(self, model: Model, priority: str, placement: str | None = None) -> Loaded:
+        """Caller holds the instance's lock."""
+        key = instance_key(model.name.display, placement)
         loaded = self._loaded.get(key)
         if loaded is not None and loaded.engine.alive:
             return loaded
         if loaded is not None:  # engine died
             del self._loaded[key]
             self.stats.unload(key, "engine exited")
-        spec = self.spec(model)
+        spec = self.instance_spec(model, placement)
         self.loading.add(key)
         try:
             await self._load_gate.acquire(priority)
             try:
-                spec, auto = await self._make_room(model, spec, priority)
+                spec, auto = await self._make_room(model, spec, priority, fixed=placement is not None)
                 engine = await self._start(spec, priority)
             finally:
                 self._load_gate.release()
@@ -434,17 +599,20 @@ class ModelManager:
                     options.append((replace(spec, device=f"CUDA{g['index']}"), True))
         return options
 
-    async def _make_room(self, model: Model, spec: ModelSpec, priority: str) -> tuple[ModelSpec, bool]:
+    async def _make_room(self, model: Model, spec: ModelSpec, priority: str,
+                         fixed: bool = False) -> tuple[ModelSpec, bool]:
         """Pick a placement and unload what is in its way (by estimate)."""
+        if (spec.device or "").lower() == "cpu":
+            return spec, False
         gpus = await asyncio.to_thread(self._gpu_reader)
         if not gpus:
             return spec, False  # no GPU readings: rely on the out-of-memory retry
-        key = model.name.display
+        key = spec.name
         now = time.time()
         free = {g["index"]: g["total"] - g["used"] - SAFETY for g in gpus}
         residents = self.residents(gpus, exclude=key)
         first = None
-        for option, auto in self._placements(model, spec, gpus):
+        for option, auto in ([(spec, False)] if fixed else self._placements(model, spec, gpus)):
             need = self.estimate(model, option, gpus)
             choice = choose_victims(need, free, residents, now, priority=priority,
                                     min_residency=self.settings.scheduler.min_residency)
@@ -510,22 +678,26 @@ class ModelManager:
 
     @contextlib.asynccontextmanager
     async def use(self, raw_name: str, keep_alive=None, priority: str | None = None,
-                  session: Session | None = None) -> AsyncIterator[Lease]:
+                  session: Session | None = None, placement: str | None = None) -> AsyncIterator[Lease]:
         """Yield a loaded model once a slot is free; load it first if needed.
 
         ``keep_alive`` from the request wins; otherwise the model's setting.
         ``priority`` orders the wait for a load and for a slot. With a
         ``session`` (chat models), the lease names the slot to send it to.
+        ``placement`` (speech): an instance on that device ("cpu", "CUDA1")
+        instead of the default one.
         """
         model = self.store.get(raw_name)
-        key = model.name.display
+        name = model.name.display
+        placement = self._instance_placement(model, placement)
+        key = instance_key(name, placement)
         ms = self.model_settings(model)
         info = current_request.get()
         if priority is None:
             priority = classify(
                 self.settings.priority_rules, header=info.header if info else None,
                 client=info.client if info else "", addr=info.addr if info else "",
-                user_agent=info.user_agent if info else "", model=key, model_priority=ms.priority,
+                user_agent=info.user_agent if info else "", model=name, model_priority=ms.priority,
                 default=self.settings.default_priority,
             )
         if info is not None:
@@ -538,7 +710,7 @@ class ModelManager:
         gate = self.gate(key)
         try:
             async with self._locks[key]:
-                loaded = await self._ensure_loaded(model, priority)
+                loaded = await self._ensure_loaded(model, priority, placement)
                 loaded.waiting += 1
                 loaded.keep_alive = ka
             try:
@@ -668,11 +840,22 @@ class ModelManager:
         return [{"id": i, "session": s.owner, "busy": s.busy, "tokens": s.tokens, "used_at": s.used_at}
                 for i, s in enumerate(loaded.slots)]
 
+    def _instance_placement(self, model: Model, placement: str | None) -> str | None:
+        """None when ``placement`` is where the default instance runs (or would)."""
+        if not placement:
+            return None
+        default = self._loaded.get(model.name.display)
+        device = default.spec.device if default is not None else self.spec(model).device
+        return None if (device or "").lower() == placement.lower() else placement
+
     async def load(self, raw_name: str, priority: str = "interactive") -> Loaded:
-        """Load without a request (admin, pins): stays for the model's keep_alive."""
-        model = self.store.get(raw_name)
-        async with self._locks[model.name.display]:
-            loaded = await self._ensure_loaded(model, priority)
+        """Load without a request (admin, pins): stays for the model's keep_alive.
+        ``raw_name`` may be an instance key (``stt/x@cpu``)."""
+        name, placement = split_key(raw_name)
+        model = self.store.get(name)
+        placement = self._instance_placement(model, placement)
+        async with self._locks[instance_key(model.name.display, placement)]:
+            loaded = await self._ensure_loaded(model, priority, placement)
             loaded.keep_alive = self.default_keep_alive(model)
             loaded.last_used = time.time()
             return loaded
@@ -681,8 +864,8 @@ class ModelManager:
         """Settings changed since it loaded: the new ones apply on reload."""
         try:
             spec = self.spec(loaded.model)
-            if loaded.auto_placed:
-                spec = replace(spec, device=loaded.spec.device)
+            if loaded.auto_placed or loaded.extra_instance:
+                spec = replace(spec, name=loaded.spec.name, device=loaded.spec.device)
             return spec != loaded.spec
         except Exception:
             return False
@@ -701,6 +884,16 @@ class ModelManager:
             await asyncio.sleep(0.2)
         await self.load(key)
         return True
+
+    def instances(self, name: str) -> list[str]:
+        """Loaded keys of a model: its default instance and any ``name@…``."""
+        return [k for k in self._loaded if k == name or (k.startswith(name + "@") and split_key(k)[0] == name)]
+
+    async def unload_all(self, name: str, reason: str = "admin") -> bool:
+        """Unload every instance of a model (an instance key unloads just that one)."""
+        keys = [name] if split_key(name)[1] else self.instances(name)
+        results = [await self.unload(k, reason) for k in keys]
+        return bool(results) and all(results)
 
     async def unload(self, key: str, reason: str = "admin") -> bool:
         """Stop a model's engine, parking its prompt caches first. False if it
@@ -776,6 +969,8 @@ class ModelManager:
             except Exception:
                 continue
             size = sum(self._file_size(p) for p in self.weight_files(model))
+            if not size:
+                continue
             if size > budget:
                 break
             budget -= size
@@ -803,7 +998,7 @@ class ModelManager:
             tick += 1
             now = time.time()
             for key, loaded in list(self._loaded.items()):
-                pinned = self.pinned(loaded.model)
+                pinned = self.is_pinned(loaded)
                 expires = loaded.expires_at
                 if not loaded.engine.alive:
                     await self.unload(key, "engine exited")

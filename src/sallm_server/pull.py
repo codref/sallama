@@ -39,7 +39,17 @@ async def pull(
     *,
     registry: str = "https://registry.ollama.ai",
     client: httpx.AsyncClient | None = None,
+    speech_settings=None,
 ) -> AsyncIterator[dict]:
+    from . import speech
+
+    if speech.catalog_entry(raw_name) is not None:
+        python = speech_settings.python if speech_settings else speech.default_python()
+        env = speech_settings.env if speech_settings else {}
+        accepted = list(getattr(speech_settings, "accept_licenses", []) or [])
+        async for event in speech.pull(store, raw_name, python=python, env=env, accepted=accepted):
+            yield event
+        return
     name = ModelName.parse(raw_name)
     base = f"{registry_base(name, registry)}/v2/{name.repository}"
     own_client = client is None

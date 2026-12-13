@@ -34,5 +34,20 @@ v1=$(curl -s --max-time 60 "$URL/v1/chat/completions" -d '{"model":"gemma4:e4b-i
   | python3 -c "import json,sys; print(json.load(sys.stdin)['choices'][0]['message']['content'].strip())" 2>/dev/null)
 [[ -n "$v1" ]] && pass "OpenAI API answers" || fail "OpenAI API: no reply"
 
+# Speech (M4): Kokoro says a sentence, parakeet hears it back.
+tmp=$(mktemp -d)
+code=$(curl -s --max-time 180 -o "$tmp/s.wav" -w "%{http_code}" "$URL/v1/audio/speech" -H 'content-type: application/json' \
+  -d '{"model":"tts-1","input":"The quick brown fox jumps over the lazy dog.","voice":"af_heart","response_format":"wav"}')
+[[ "$code" == 200 ]] && pass "speech (tts) answers" || fail "speech: HTTP $code (sallm-server pull tts/kokoro?)"
+heard=$(curl -s --max-time 180 "$URL/v1/audio/transcriptions" -F file=@"$tmp/s.wav" -F model=whisper-1 -F response_format=text 2>/dev/null)
+[[ "${heard,,}" == *"lazy dog"* ]] && pass "transcription hears it back" || fail "transcription: ${heard:-no reply} (sallm-server pull stt/parakeet-tdt-0.6b-v3?)"
+dev=$(curl -s --max-time 180 -D - -o /dev/null "$URL/v1/audio/transcriptions" -F file=@"$tmp/s.wav" -F model=whisper-1 \
+  -H 'X-Sallm-Device: cpu' | tr -d '\r' | sed -n 's/^x-sallm-device: //Ip')
+[[ "$dev" == "cpu" ]] && pass "X-Sallm-Device: cpu runs on the CPU" || fail "forced CPU ran on: ${dev:-no reply}"
+rm -rf "$tmp"
+
+m=$(curl -s --max-time 10 "$URL/metrics" | grep -c '^sallm_')
+[[ "${m:-0}" -gt 0 ]] && pass "/metrics: $m samples" || fail "/metrics: nothing"
+
 echo "$ok ok, $bad failed"
 [[ $bad -eq 0 ]]

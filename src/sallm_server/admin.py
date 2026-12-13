@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import time
 from collections import deque
 from pathlib import Path
@@ -16,7 +17,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from . import __version__, config_edit
-from .config import Settings, load_settings
+from .config import SPEECH_KINDS, Settings, load_settings
 from .engine import EngineError
 from .gpu import gpu_status, ram_status, rss
 from .manager import ModelManager
@@ -25,6 +26,15 @@ from .pull import pull
 from .scheduler import PRIORITIES
 from .store import ModelNotFound, Store
 
+
+
+def parent_pid(pid: int) -> int:
+    """The parent of *pid* (from /proc), or 0 when it cannot be read."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        return int(stat.rsplit(")", 1)[1].split()[1])
+    except (OSError, ValueError, IndexError):
+        return 0
 
 def _tail(path: Path, lines: int) -> list[str]:
     """Last ``lines`` lines of a file, reading only its end."""
@@ -119,7 +129,7 @@ def create_admin_app(settings: Settings, store: Store, manager: ModelManager) ->
             name = m.name.display
             if manager.pinned(m) and name not in manager._loaded and name not in manager.loading:
                 manager._spawn(manager._load_pin(name))
-        return [i.model.name.display for i in manager.running() if manager.pending_restart(i)]
+        return [i.key for i in manager.running() if manager.pending_restart(i)]
 
     # ── read ─────────────────────────────────────────────────────────────
     @app.get("/admin/state")
@@ -128,13 +138,15 @@ def create_admin_app(settings: Settings, store: Store, manager: ModelManager) ->
         loaded = []
         now = time.time()
         for item in manager.running():
-            name = item.model.name.display
+            name = item.key  # the model, or model@device for an extra speech instance
             pid = item.engine.pid
             on = [g["index"] for g in gpus if pid in g["pids"]]
             act = manager.activity[name]
             loaded.append({
                 "name": name,
                 "kind": item.spec.kind,
+                "speech": item.spec.kind in SPEECH_KINDS,
+                "source": item.spec.source,  # speech: the model the worker loads
                 "state": "busy" if item.inflight else "idle",
                 "pinned": manager.pinned(item.model),
                 "priority": act.top_at_now(now) if act.at else None,
@@ -178,7 +190,11 @@ def create_admin_app(settings: Settings, store: Store, manager: ModelManager) ->
             })
         ours = {item["pid"] for item in loaded if item.get("pid")}
         for g in gpus:
-            g["others"] = sum(used for pid, used in g["pids"].items() if pid not in ours)
+            # An engine still loading has no row with a pid yet, but it is our
+            # child: count it as starting, not as another process's memory.
+            starting = {pid for pid in g["pids"] if pid not in ours and parent_pid(pid) == os.getpid()}
+            g["starting"] = sum(g["pids"][pid] for pid in starting)
+            g["others"] = sum(used for pid, used in g["pids"].items() if pid not in ours and pid not in starting)
             g["pids"] = {str(k): v for k, v in g["pids"].items()}
         return {
             "version": __version__,
@@ -215,6 +231,7 @@ def create_admin_app(settings: Settings, store: Store, manager: ModelManager) ->
                 "size": m.size,
                 "modified": m.modified.timestamp(),
                 "kind": kind,
+                "speech": kind in SPEECH_KINDS,
                 "vision": store.projector_path(m) is not None and kind != "embedding",
                 "draft": store.draft_path(m) is not None and kind != "embedding" and eff.draft is not False,
                 "loaded": name in loaded,
@@ -278,8 +295,8 @@ def create_admin_app(settings: Settings, store: Store, manager: ModelManager) ->
     @app.post("/admin/unload")
     async def unload(request: Request):
         name = model_name(await body(request))
-        if not await manager.unload(name):
-            busy = any(i.model.name.display == name for i in manager.running())
+        if not await manager.unload_all(name):
+            busy = any(i.model.name.display == name or i.key == name for i in manager.running())
             return error(409, f"{name} is busy") if busy else {"model": name, "unloaded": False}
         return {"model": name, "unloaded": True}
 
@@ -362,7 +379,7 @@ def create_admin_app(settings: Settings, store: Store, manager: ModelManager) ->
     async def delete(request: Request):
         name = model_name(await body(request))
         if any(i.model.name.display == name for i in manager.running()):
-            if not await manager.unload(name):
+            if not await manager.unload_all(name):
                 return error(409, f"{name} is busy; try again when idle")
         store.delete(ModelName.parse(name))
         return {"model": name, "deleted": True}

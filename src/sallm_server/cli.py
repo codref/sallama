@@ -15,10 +15,11 @@ import logging
 import sys
 import urllib.request
 
+from . import gguf, speech
 from .config import load_settings
 from .names import ModelName
 from .pull import PullError, pull
-from .store import ModelNotFound, Store
+from .store import MT_LICENSE, MT_SYSTEM, MT_TEMPLATE, ModelNotFound, Store
 
 
 def _size(n: int) -> str:
@@ -122,9 +123,11 @@ def cmd_serve(args, settings) -> int:
 def cmd_pull(args, settings) -> int:
     store = Store(settings.models_dir)
 
-    async def run() -> None:
+    async def run(model: str) -> None:
+        if len(args.model) > 1:
+            print(f"── {model}")
         open_line = None  # status of the progress line being redrawn
-        async for event in pull(store, args.model, registry=settings.registry):
+        async for event in pull(store, model, registry=settings.registry, speech_settings=settings.speech):
             status = event["status"]
             if event.get("total"):
                 pct = 100 * event.get("completed", 0) // event["total"]
@@ -138,18 +141,109 @@ def cmd_pull(args, settings) -> int:
         if open_line:
             print()
 
+    failed = 0
+    for model in args.model:
+        try:
+            asyncio.run(run(model))
+        except (PullError, ValueError, ModelNotFound, RuntimeError) as exc:
+            print(f"\nerror: {exc}", file=sys.stderr)
+            failed += 1
+    return 1 if failed else 0
+
+
+def show_info(settings, store: Store, raw_name: str) -> dict:
+    """What `show` prints: the model as stored and as it would be served."""
+    from .manager import ModelManager
+
+    model = store.get(raw_name)
+    manager = ModelManager(settings, store, gpu_reader=lambda: [])
+    kind = manager.kind(model)
+    ms = manager.model_settings(model)
+    spec = manager.spec(model)
+    info: dict = {"name": model.name.display, "id": model.id, "kind": kind,
+                  "modified": model.modified.astimezone().strftime("%Y-%m-%d %H:%M")}
+    if speech.is_speech(model):
+        cfg = speech.config(store, model)
+        info.update({"backend": cfg.get("backend"), "loads": cfg.get("model"),
+                     "files": "Hugging Face cache (" + (settings.speech.env.get("HF_HUB_CACHE") or "default") + ")",
+                     "worker python": settings.speech.python, "vram estimate": _size(int(cfg.get("vram") or 0))})
+    else:
+        meta = manager.metadata(model)
+        cfg = store.config(model)
+        caps = ["embedding"] if kind == "embedding" else ["completion"]
+        if kind != "embedding":
+            template = str(meta.get("tokenizer.chat_template") or "")
+            caps += [c for c, ok in (("tools", "tools" in template),
+                                     ("thinking", "enable_thinking" in template or "reasoning_content" in template),
+                                     ("vision", store.projector_path(model) is not None),
+                                     ("draft", spec.draft is not None)) if ok]
+        info.update({
+            "architecture": meta.get("general.architecture", ""), "parameters": cfg.get("model_type", ""),
+            "quantization": cfg.get("file_type", ""), "size": _size(model.size),
+            "trained context": gguf.arch_value(meta, "context_length"),
+            "served context": spec.ctx_per_slot, "slots": spec.parallel, "capabilities": ", ".join(caps),
+            "weights": str(spec.weights),
+        })
+        if spec.projector:
+            info["projector"] = str(spec.projector)
+        if spec.draft:
+            info["draft"] = str(spec.draft)
+        params = store.params(model)
+        if params:
+            info["model parameters"] = ", ".join(f"{k}={v}" for k, v in params.items())
+    ka = ms.keep_alive if ms.keep_alive is not None else settings.keep_alive
+    keep = "never unloads" if ms.pin or ka < 0 else (f"{ka / 3600:g}h" if ka >= 3600 and not ka % 3600 else
+                                                    f"{ka / 60:g}m" if ka >= 60 else f"{ka:g}s")
+    info.update({"device": spec.device or "auto", "keep_alive": keep,
+                 "priority": ms.priority or settings.default_priority, "pinned": bool(ms.pin)})
+    if ms.extra_args and not speech.is_speech(model):
+        info["extra args"] = " ".join(ms.extra_args)
+    overrides = settings.models.get(model.name.display)
+    if overrides:
+        info["overrides"] = ", ".join(k for k, v in overrides.__dict__.items() if v not in (None, [], False))
+    return info
+
+
+def cmd_show(args, settings) -> int:
+    store = Store(settings.models_dir)
     try:
-        asyncio.run(run())
-    except (PullError, ValueError) as exc:
-        print(f"\nerror: {exc}", file=sys.stderr)
+        model = store.get(args.model)
+    except (ModelNotFound, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
         return 1
+    part = next((p for p in ("modelfile", "template", "system", "license", "parameters") if getattr(args, p)), None)
+    if part:
+        if part == "parameters":
+            print(json.dumps(store.params(model), indent=1))
+        elif part == "modelfile":
+            text = f"FROM {store.weights_path(model)}\n" if not speech.is_speech(model) else ""
+            mt = {"template": MT_TEMPLATE, "system": MT_SYSTEM}
+            for key, media in mt.items():
+                body = store.text_layer(model, media)
+                if body:
+                    text += f'{key.upper()} """{body}"""\n'
+            for k, v in store.params(model).items():
+                for x in v if isinstance(v, list) else [v]:
+                    text += f"PARAMETER {k} {json.dumps(x) if isinstance(x, str) else x}\n"
+            print(text, end="")
+        else:
+            media = {"template": MT_TEMPLATE, "system": MT_SYSTEM, "license": MT_LICENSE}[part]
+            print(store.text_layer(model, media))
+        return 0
+    info = show_info(settings, store, args.model)
+    if args.json:
+        print(json.dumps(info, indent=1))
+        return 0
+    width = max(len(k) for k in info)
+    for key, value in info.items():
+        print(f"  {key:<{width}}  {value}")
     return 0
 
 
 def cmd_list(args, settings) -> int:
     store = Store(settings.models_dir)
     rows = [
-        (m.name.display, m.id, _size(m.size), m.modified.astimezone().strftime("%Y-%m-%d %H:%M"))
+        (m.name.display, m.id, "speech" if speech.is_speech(m) else _size(m.size), m.modified.astimezone().strftime("%Y-%m-%d %H:%M"))
         for m in store.list()
     ]
     widths = [max(len(r[i]) for r in rows + [("NAME", "ID", "SIZE", "MODIFIED")]) for i in range(4)]
@@ -179,7 +273,8 @@ def cmd_ps(args, settings) -> int:
         return 1
     print(f"{'NAME':32} {'VRAM':>9} {'CONTEXT':>8}  UNTIL")
     for m in models:
-        print(f"{m['name']:32} {_size(m['size_vram']):>9} {m['context_length']:>8}  {m['expires_at'] or 'forever'}")
+        ctx = m["context_length"] or "-"  # speech models have no context window
+        print(f"{m['name']:32} {_size(m['size_vram']):>9} {ctx:>8}  {m['expires_at'] or 'forever'}")
     return 0
 
 
@@ -446,8 +541,15 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("serve", help="run the API server")
     p.add_argument("--host")
     p.add_argument("--port", type=int)
-    p = sub.add_parser("pull", help="download a model")
+    p = sub.add_parser("pull", help="download models (Ollama registry, hf.co GGUF, speech catalog)",
+                       description="Names: gemma4:26b (Ollama registry), hf.co/org/repo:quant (GGUF on "
+                                   "Hugging Face), or a speech model: " + ", ".join(speech.CATALOG) + ".")
+    p.add_argument("model", nargs="+")
+    p = sub.add_parser("show", help="show a model: kind, context, capabilities, settings")
     p.add_argument("model")
+    for part in ("modelfile", "template", "system", "license", "parameters"):
+        p.add_argument(f"--{part}", action="store_true", help=f"print only the {part}")
+    p.add_argument("--json", action="store_true")
     sub.add_parser("list", help="list downloaded models")
     p = sub.add_parser("rm", help="delete a model")
     p.add_argument("model")
@@ -500,7 +602,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     settings = load_settings(args.config)
     handler = {
-        "serve": cmd_serve, "pull": cmd_pull, "list": cmd_list, "rm": cmd_rm, "ps": cmd_ps,
+        "serve": cmd_serve, "pull": cmd_pull, "show": cmd_show, "list": cmd_list, "rm": cmd_rm, "ps": cmd_ps,
         "load": cmd_load, "unload": cmd_unload, "reload": cmd_reload, "set": cmd_set,
         "pin": cmd_pin, "unpin": cmd_pin, "priority": cmd_priority, "scheduler": cmd_scheduler,
         "config": cmd_config, "top": cmd_top, "engine": cmd_engine, "import-ollama": cmd_import,

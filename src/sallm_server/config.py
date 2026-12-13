@@ -19,6 +19,8 @@ from .engines import default_root, engine_env
 from .scheduler import Rule, check_priority
 
 
+SPEECH_KINDS = ("stt", "tts", "diarize", "voiceprint")  # speech.FAMILIES
+
 _DURATION = re.compile(r"(\d+(?:\.\d+)?)(ms|s|m|h)")
 _UNITS = {"ms": 0.001, "s": 1, "m": 60, "h": 3600}
 
@@ -78,6 +80,48 @@ class EngineSettings:
     env: dict[str, str] = field(default_factory=lambda: engine_env(_OLLAMA_LIB))
     # Seconds to wait for a model to load before giving up.
     start_timeout: float = 180.0
+
+
+def _speech_python() -> str:
+    from .speech import default_python
+
+    return default_python()
+
+
+@dataclass
+class SpeechSettings:
+    """Speech workers (M4): the Python that runs them and its environment."""
+
+    # An interpreter whose environment has torch, NeMo, faster-whisper,
+    # kokoro and parakeet's pawn_core / pawn_diarize (the worker reuses
+    # parakeet's loading code). Default: parakeet's venv, if present.
+    python: str = field(default_factory=_speech_python)
+    # Extra environment for the workers, e.g. HF_HUB_CACHE, HF_TOKEN.
+    env: dict[str, str] = field(default_factory=dict)
+    # Model for each family when a request names none or an OpenAI model
+    # (whisper-1, tts-1); otherwise the first installed one.
+    defaults: dict[str, str] = field(default_factory=dict)
+    # Run a request on the CPU when no GPU has room for it (or it ran out of
+    # GPU memory), rather than failing (M4b).
+    cpu_fallback: bool = True
+    # Honour the client's ``device`` field / X-Sallm-Device header. A model's
+    # own ``device`` in ``models:`` always wins.
+    client_device: bool = True
+    # Long transcriptions are cut at silences and run on two workers at once.
+    split: SplitSettings = field(default_factory=lambda: SplitSettings())
+    # Models whose licence the owner accepted (tts/xtts-v2: Coqui CPML,
+    # non-commercial); they do not load otherwise.
+    accept_licenses: list[str] = field(default_factory=list)
+
+
+@dataclass
+class SplitSettings:
+    """Parallel chunked transcription (M4b)."""
+
+    min_seconds: float = 600.0  # shorter audio runs as one request
+    chunk_seconds: float = 300.0
+    max_replicas: int = 2  # workers of the same model at once (one per GPU)
+    use_cpu: bool = False  # a CPU worker takes chunks too (slow: it takes fewer)
 
 
 @dataclass
@@ -184,6 +228,13 @@ class Settings:
             ],
         )
     )
+    # Speech models: GPU1 with the embedder (GPU0 is for chat), unloaded after
+    # 10 idle minutes as parakeet did, and the "speech" class: a waiting
+    # transcription is served before chat (PLAN.md §4 rule 2).
+    speech_defaults: ModelSettings = field(
+        default_factory=lambda: ModelSettings(device="CUDA1", keep_alive=600.0, priority="speech")
+    )
+    speech: SpeechSettings = field(default_factory=SpeechSettings)
     models: dict[str, ModelSettings] = field(default_factory=dict)
     scheduler: SchedulerSettings = field(default_factory=SchedulerSettings)
     # Requests' class: header X-Sallm-Priority, else these rules, else the
@@ -205,7 +256,12 @@ class Settings:
 
     def model_settings(self, name: str, kind: str) -> ModelSettings:
         """Effective settings: per-model values over the defaults for its kind."""
-        base = self.embedding_defaults if kind == "embedding" else self.completion_defaults
+        if kind == "embedding":
+            base = self.embedding_defaults
+        elif kind in SPEECH_KINDS:
+            base = self.speech_defaults
+        else:
+            base = self.completion_defaults
         own = self.models.get(name) or ModelSettings()
         keep = own.keep_alive if own.keep_alive is not None else base.keep_alive
         return ModelSettings(
@@ -224,7 +280,8 @@ class Settings:
         (they need a server restart). Command-line overrides stay."""
         for name, value in self.cli_overrides.items():
             setattr(other, name, value)
-        for name in ("keep_alive", "registry", "embedding_defaults", "completion_defaults", "models", "engine",
+        for name in ("keep_alive", "registry", "embedding_defaults", "completion_defaults", "speech_defaults",
+                     "speech", "models", "engine",
                      "single_gpu_max_bytes", "big_model_device", "scheduler", "priority_rules",
                      "default_priority"):
             setattr(self, name, getattr(other, name))
@@ -313,6 +370,28 @@ def load_settings(path: str | Path | None = None) -> Settings:
         s.embedding_defaults = _model_settings(raw["embedding_defaults"])
     if "completion_defaults" in raw:
         s.completion_defaults = _model_settings(raw["completion_defaults"])
+    if "speech_defaults" in raw:
+        s.speech_defaults = _model_settings(raw["speech_defaults"])
+    sp = raw.get("speech") or {}
+    if sp.get("python"):
+        s.speech.python = str(Path(sp["python"]).expanduser())
+    if sp.get("env"):
+        s.speech.env = {str(k): str(v) for k, v in sp["env"].items()}
+    if sp.get("defaults"):
+        s.speech.defaults = {str(k): str(v) for k, v in sp["defaults"].items()}
+    for key in ("cpu_fallback", "client_device"):
+        if key in sp:
+            setattr(s.speech, key, bool(sp[key]))
+    if sp.get("accept_licenses"):
+        s.speech.accept_licenses = [str(x) for x in sp["accept_licenses"]]
+    split = sp.get("split") or {}
+    for key in ("min_seconds", "chunk_seconds"):
+        if key in split:
+            setattr(s.speech.split, key, float(split[key]))
+    if "max_replicas" in split:
+        s.speech.split.max_replicas = max(1, int(split["max_replicas"]))
+    if "use_cpu" in split:
+        s.speech.split.use_cpu = bool(split["use_cpu"])
     s.models = {name: _model_settings(m) for name, m in (raw.get("models") or {}).items()}
     s.scheduler = _scheduler_settings(raw.get("scheduler"))
     s.priority_rules = [Rule.parse(r) for r in raw.get("priority_rules") or []]

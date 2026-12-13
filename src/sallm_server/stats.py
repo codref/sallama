@@ -1,17 +1,77 @@
 """Recent request and load events, for the UI's counters and per-model figures.
 
-In memory only, last 15 minutes; history over days is Prometheus' job (M5).
+In memory only, last 15 minutes; history over days is Prometheus' job:
+``totals`` keeps running counts since start for /metrics (metrics.py).
 """
 
 from __future__ import annotations
 
 import time
-from collections import deque
+from collections import defaultdict, deque
 from dataclasses import dataclass, field
 
 from .scheduler import current_request
 
 WINDOW = 15 * 60
+# Upper bounds (seconds) of the request and queue-wait histograms.
+BUCKETS = (0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600)
+
+
+def unload_reason(reason: str) -> str:
+    """A small set of labels for /metrics ("evicted for gemma4:26b" -> evicted)."""
+    for key in ("evicted", "idle", "keep_alive", "reload", "shutdown", "engine exited", "admin"):
+        if reason.startswith(key):
+            return key.replace(" ", "_")
+    return "other"
+
+
+@dataclass
+class Totals:
+    """Running counters since the server started, per label tuple."""
+
+    requests: dict = field(default_factory=lambda: defaultdict(int))  # (model, priority, ok)
+    request_seconds: dict = field(default_factory=lambda: defaultdict(float))  # model
+    request_buckets: dict = field(default_factory=lambda: defaultdict(lambda: [0] * (len(BUCKETS) + 1)))
+    wait_seconds: dict = field(default_factory=lambda: defaultdict(float))  # model
+    wait_buckets: dict = field(default_factory=lambda: defaultdict(lambda: [0] * (len(BUCKETS) + 1)))
+    prompt_tokens: dict = field(default_factory=lambda: defaultdict(int))
+    cached_tokens: dict = field(default_factory=lambda: defaultdict(int))  # where known
+    cache_known_prompt_tokens: dict = field(default_factory=lambda: defaultdict(int))
+    gen_tokens: dict = field(default_factory=lambda: defaultdict(int))
+    gen_seconds: dict = field(default_factory=lambda: defaultdict(float))
+    restored_tokens: dict = field(default_factory=lambda: defaultdict(int))
+    loads: dict = field(default_factory=lambda: defaultdict(int))  # (model, ok)
+    load_seconds: dict = field(default_factory=lambda: defaultdict(float))  # model
+    unloads: dict = field(default_factory=lambda: defaultdict(int))  # (model, reason)
+
+    @staticmethod
+    def _observe(buckets: list[int], value: float) -> None:
+        for i, bound in enumerate(BUCKETS):
+            if value <= bound:
+                buckets[i] += 1
+                return
+        buckets[-1] += 1
+
+    def add(self, e: "Event") -> None:
+        m = e.model
+        if e.kind == "request":
+            self.requests[(m, e.priority or "", e.ok)] += 1
+            self.request_seconds[m] += e.seconds
+            self._observe(self.request_buckets[m], e.seconds)
+            self.wait_seconds[m] += e.wait_s
+            self._observe(self.wait_buckets[m], e.wait_s)
+            self.prompt_tokens[m] += e.prompt_tokens
+            if e.cached_tokens >= 0:
+                self.cached_tokens[m] += e.cached_tokens
+                self.cache_known_prompt_tokens[m] += e.prompt_tokens
+            self.gen_tokens[m] += e.gen_tokens
+            self.gen_seconds[m] += e.gen_ms / 1000
+            self.restored_tokens[m] += e.restored
+        elif e.kind == "load":
+            self.loads[(m, e.ok)] += 1
+            self.load_seconds[m] += e.seconds
+        elif e.kind == "unload":
+            self.unloads[(m, unload_reason(e.error))] += 1
 
 
 @dataclass
@@ -36,8 +96,10 @@ class Event:
 @dataclass
 class Stats:
     events: deque[Event] = field(default_factory=deque)
+    totals: Totals = field(default_factory=Totals)
 
     def add(self, event: Event) -> None:
+        self.totals.add(event)
         self.events.append(event)
         cutoff = time.time() - WINDOW
         while self.events and self.events[0].at < cutoff:

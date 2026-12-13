@@ -394,6 +394,9 @@ class SallmTop(App):
             if g["others"] > 2**28:
                 line.append_text(tag(f"other processes {gib(g['others'])} GB", T.WARN))
                 line.append(" ")
+            if g.get("starting", 0) > 2**28:
+                line.append_text(tag(f"starting {gib(g['starting'])} GB", T.MUTED))
+                line.append(" ")
             line.append(", ".join(names) or "—", style=T.ICE if names else T.MUTED)
             lines.append(line)
         ram = st.get("ram") or {}
@@ -430,14 +433,17 @@ class SallmTop(App):
             parked = m.get("parked") or {}
             if sess or parked:
                 notes.append(f"{len(sess)} conv in slots, {parked.get('slots', 0)} parked ", style=T.VIOLET)
+            if m.get("speech"):
+                notes.append(f"♪ {m['kind']} · {m.get('source') or ''} ", style=T.INFO)
             if m["pending_restart"]:
                 notes.append("⟳ settings changed", style=T.WARN)
+            speech_row = bool(m.get("speech"))
             table.add_row(
                 m["name"], prio(m.get("priority")), state,
                 Text(queue, style=f"bold {T.WARN}" if m.get("queue") else ""), wait,
                 ",".join(map(str, m["gpus"])) or "?", size(m["vram"]),
-                str(m["ctx_size"]), str(m["slots"]),
-                "-" if m.get("reuse_pct") is None else f"{m['reuse_pct']:.0f}%",
+                "-" if speech_row else str(m["ctx_size"]), "-" if speech_row else str(m["slots"]),
+                "-" if speech_row or m.get("reuse_pct") is None else f"{m['reuse_pct']:.0f}%",
                 "-" if m.get("tok_s") is None else f"{m['tok_s']:.0f}",
                 f"{m['rate_per_min']:.1f}" if m.get("rate_per_min") else "-",
                 expires, notes, key=m["name"],
@@ -499,12 +505,13 @@ class SallmTop(App):
                 temp_text.append(f" {100 * m['residency']:.0f}%", style=T.MUTED)
             table.add_row(
                 m["name"], m["kind"] + (" +vision" if m.get("vision") else "") + (" +draft" if m.get("draft") else ""),
-                size(m["size"]), temp_text,
+                "HF cache" if m.get("speech") else size(m["size"]), temp_text,
                 Text("◆", style=f"bold {T.HOT}") if st.get("pin") else "",
                 Text(st.get("priority") or "-", style=(f"bold {T.WARN}" if "priority" in own else
                                                        PRIO_STYLE.get(st.get("priority") or "", ""))),
-                cell("device", st.get("device") or "-"), cell("ctx_size", str(st.get("ctx_size"))),
-                cell("parallel", str(st.get("parallel"))), cell("keep_alive", duration(st.get("keep_alive"))),
+                cell("device", st.get("device") or "-"),
+                cell("ctx_size", "-" if m.get("speech") else str(st.get("ctx_size"))),
+                cell("parallel", "-" if m.get("speech") else str(st.get("parallel"))), cell("keep_alive", duration(st.get("keep_alive"))),
                 ", ".join(own) or "", key=m["name"],
             )
         if table.row_count:

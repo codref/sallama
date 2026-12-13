@@ -6,10 +6,12 @@ unloading models based on what is waiting in the queues.
 
 Status: M0 done; M1 built (2026-12-12) — its exit test, a day of pawn on
 sallm-server, is running; UI-1 built; M2 and UI-2 built and deployed (system
-service), both M2 exit checks pass. M3 in progress: session affinity and
-per-slot parking deployed; window reporting built (not deployed);
-30-turn baseline taken.
-See §8.
+service), both M2 exit checks pass. M3 deployed (session affinity,
+per-slot parking, window reporting, checkpoint cap 4); its pawn exit test is
+left. M4 (speech), M4b (placement by audio length, CPU/GPU choice,
+parallel chunks, XTTS, command ASR) and M5 (hf.co pull, show, /metrics,
+dashboard) built 2026-12-13, not deployed: needs a sallm-server restart,
+then parakeet switched with `models.speech_server`. See §8.
 
 ---
 
@@ -735,6 +737,154 @@ config file, and the Overview matches `nvidia-smi`.
 - Not done yet in M3: a run long enough to trim history, the real pawn exit
   test (pawn is on OpenRouter now; needs switching to the local model).
 
+**M4 progress (2026-12-13): speech built, not deployed.**
+- **Models:** a speech model is a manifest under a family namespace whose
+  config layer (`application/vnd.sallm.speech.config.v1+json`) names the
+  worker family, backend and Hugging Face model; no blobs, the files stay in
+  the HF cache (parakeet's, via `speech.env.HF_HUB_CACHE`). Catalog
+  (`speech.py`): `stt/parakeet-tdt-0.6b-v3`, `stt/whisper-large-v3`,
+  `stt/whisper-medium`, `tts/kokoro`, `diarize/nemotron-3`,
+  `diarize/sortformer-4spk`, `diarize/pyannote-community-1` (gated),
+  `voiceprint/titanet-large`. `sallm-server pull <name>` fills the cache and
+  writes the manifest; the first five used here are pulled.
+- **Workers:** `speech_worker.py`, one process per loaded speech model, run
+  with parakeet's Python (`speech.python`, default parakeet's venv) and
+  `-P`. Stdlib HTTP server; loading and inference are parakeet's own code
+  (`pawn_core.transcription`, `pawn_core.tts`, `pawn_diarize` backends and
+  extractors), so results match what parakeet did in-process. Audio is
+  converted with ffmpeg to 16 kHz mono first. `SpeechWorker` subclasses the
+  llama-server engine (start, health, stop, log, out-of-memory detection),
+  so the scheduler places, measures, evicts and unloads speech models like
+  any other: defaults GPU1, keep_alive 10m, class `speech` (above chat, §4
+  rule 2), one request at a time.
+- **Endpoints** (`audio.py`): OpenAI `/v1/audio/transcriptions` (json,
+  text, verbose_json with word/segment granularity, srt, vtt; extras:
+  `char` granularity, `duration`) and `/v1/audio/speech` (mp3, opus, aac,
+  flac, wav, pcm via ffmpeg; extra `language`); not OpenAI: `/v1/audio/
+  diarize` (turns) and `/v1/audio/voiceprints` (float32 PCM crops ->
+  L2-normalised embeddings, several per request). `model` may be the store
+  name, the HF id it loads (what parakeet is configured with) or an OpenAI
+  name (`whisper-1`, `tts-1` -> `speech.defaults` or the first installed).
+- **Measured on GPU1** (cold load to ready / VRAM after load):
+
+  | model | load | VRAM |
+  |---|---|---|
+  | parakeet-tdt-0.6b-v3 | 10–12 s | 2.9 GB |
+  | whisper large-v3 (fp16) | 4.4 s | 2.8 GB |
+  | kokoro | 4–15 s | 0.4–0.9 GB |
+  | Nemotron-3 -> sortformer 4spk | 5.6 s | 0.7 GB |
+  | titanet-large | 4.7 s | 0.4 GB |
+
+  Nemotron-3 resolves to sortformer 4spk because parakeet's NeMo lacks RoPE
+  (same fallback as in-process). Round trip Kokoro -> parakeet transcribes
+  its own sentence (one word off: "sallm" -> "Sound"); whisper with
+  `language=it` exact.
+- **parakeet side** (branch `sallm-server-speech`, not committed):
+  `pawn_core/speech_client.py`. With `models.speech_server` set,
+  `TranscriptionEngine` (nemo and whisper), `TTSEngine` (Kokoro) and
+  `DiarizationEngine` (backend + voiceprint extractor) send the work to
+  sallm-server and load nothing; chunking, timestamps and gallery matching
+  stay in parakeet. Live against a test instance: chunked parakeet,
+  multi-file conversation offsets, whisper, Italian Kokoro and a full
+  `diarize()` with voiceprints. 9 new tests; the 7 failing parakeet tests
+  fail without this change too. `speech_server` is commented out in
+  pawnai.yaml until sallm-server is restarted with the audio endpoints.
+- **Left in parakeet:** ~~XTTS and the edge command ASR~~ moved in M4b
+  (below); parakeet loads no speech model once `speech_server` is set.
+- **UI-3:** Overview marks speech workers (♪ family · source, no ctx/slots);
+  Models lists them as stt/tts/diarize/voiceprint, size "HF cache"; `ps` and
+  `list` show them. 138 sallm-server tests pass (17 new, metrics and show included).
+
+**M4b (2026-12-13): speech placement by payload, CPU/GPU choice, parallel
+chunks, XTTS and command ASR. Built, not deployed.**
+- **Why:** pawn kept transcription and diarization on the CPU because long
+  recordings ran out of GPU memory; the memory that runs out is the work for
+  long audio, not the weights. Measured: parakeet on 25 minutes in one pass
+  asks for 20.6 GiB ("Tried to allocate"), Sortformer for 25.8 GiB; attention
+  grows faster than the audio.
+- **Instances:** a speech model may run as several workers, one per
+  placement: the default (`stt/x`) and `stt/x@cpu`, `stt/x@CUDA0` …
+  (`manager.instance_key`). Each has its own lock, gate, keep_alive and
+  measurement; pins hold only the default one; `unload_all` / delete stop
+  them all; `ps` and admin state show the instance key.
+- **Device choice:** `device` field (form, JSON, query) or `X-Sallm-Device`
+  header: `auto` (default), `cpu`, `gpu`, `CUDA0`, `CUDA1`. A model's own
+  `device` under `models:` wins; `speech.client_device: false` ignores the
+  client. Replies carry `X-Sallm-Device` (where it ran).
+- **Payload-aware placement** (`manager.speech_options`): uploads are decoded
+  once (ffmpeg, 16 kHz mono) so the length is exact. The worker empties
+  PyTorch's cache after each request; sallm-server samples the worker's GPU
+  memory (nvidia-smi, every 0.5 s) during it, and keeps (seconds, peak bytes)
+  per model (`speech-work.json`, last 20). Need = largest bytes per second
+  seen × 1.25, never under a longer request's peak. Order: GPUs where it fits
+  now (default first) → default GPU after unloading lower-class models in the
+  way → CPU (`speech.cpu_fallback`) → the rest. Out of memory: learn the need
+  from PyTorch's message, re-rank, try the next (so a 25 min diarization
+  went CUDA1 → CPU, the next one straight to the CPU).
+  PyTorch's own peak counters read 0 under NeMo; NeMo's CUDA-graph TDT
+  decoder crashes ("illegal memory access") after `empty_cache`, so the
+  worker turns graph decoding off (same output, 0.04 s per 8 s clip).
+- **Long transcriptions** (`chunks.py`, `speech.split`): ≥ 600 s are cut near
+  every 300 s at the middle of a silence (ffmpeg silencedetect, ±15 s), the
+  pieces run on a worker per GPU with room (a work queue: whoever is free
+  takes the next), timestamps moved by each piece's start. Cut even with one
+  worker: cutting is what avoids the 20 GiB pass. Live, 25 min (192 × a
+  6.8 s sentence + 1 s pause): single CUDA1 request → out of memory; auto →
+  5 pieces on CUDA1 + CUDA0, all 192 sentences, words in order, 21.6 s with
+  both cold loads (≈2 s per 300 s piece; 3.3–3.9 GB work per piece). A
+  second GPU pays off only when warm or for much longer audio.
+- **Edge command ASR:** `stt/faster-whisper-{tiny,base,small,medium}`
+  (backend `fwcommand`, int8 as pawn ran them). The decode moved to
+  `pawn_core/command_asr.py` (used by pawn-server locally and by the
+  worker); `/v1/audio/transcriptions` takes `prompt`, `language`, plus
+  `languages` (comma list) and `prompts` (JSON), and verbose_json returns
+  `language_probability`. Command models are never the default for
+  `whisper-1`. Live: 4.4 s cold, 0.25 s warm; prompt honoured; `it,en` → en.
+- **XTTS:** `tts/xtts-v2` (resident worker; latents cached per voice), only
+  with `speech.accept_licenses: [tts/xtts-v2]` (Coqui CPML). Cloned voices
+  via `GET/POST /v1/audio/voices`, `DELETE /v1/audio/voices/{name}`
+  (stored as 24 kHz WAV under `~/.local/share/sallm-server/voices`); `voice`
+  `@Name` for built-in speakers. Long input is cut at sentences (≤ 200
+  chars). Live: cloned voice 21.5 s cold (upload included), built-in 0.9 s
+  warm for 6.3 s of Italian; both transcribe back correctly.
+- **parakeet** (`sallm-server-speech`): `RemoteXTTS` (same `run` as the
+  subprocess worker; uploads a voice once as `name-<hash of samples>`, so a
+  re-recorded voice gets a new copy), `EdgeASR` remote path and warm,
+  `models.speech_device` → `X-Sallm-Device`. pawnai.yaml's sm_120 comment was
+  stale (torch 2.9.1+cu128 has sm_120).
+- **Metrics:** `sallm_speech_placement_total{event=cpu_fallback|oom_retry|
+  split_requests}`, `sallm_speech_chunks_total`. check.sh also forces a CPU
+  transcription. 153 sallm-server tests pass (15 new for M4b); parakeet:
+  1274 pass, the 6 failures predate this work.
+- **Open:** the TUI Requests tab does not show the device yet (the reply
+  header and `ps` do). Work memory is learned per model, not per GPU.
+
+**M5 progress (2026-12-13): built, not deployed.**
+- `pull hf.co/org/repo:quant` worked already (registry protocol); checked
+  live with `hf.co/bartowski/SmolLM2-135M-Instruct-GGUF:Q4_K_M`: pulled,
+  chatted on a test instance, removed. `pull` takes several names.
+- Speech manifests: see M4.
+- `sallm-server show <model>` (`--json`, `--modelfile`, `--template`,
+  `--system`, `--license`, `--parameters`): kind, architecture, quant,
+  trained and served context, capabilities, files, effective settings and
+  overrides; for speech models the backend, HF model, worker Python.
+- systemd unit: done in M2 (`deploy/sallm-server-system.service`).
+- `GET /metrics` (Prometheus text format, no dependency): requests by
+  model/class/outcome, request and queue-wait histograms, prompt / cached /
+  generated / restored tokens, generation time, loads, load time, unloads by
+  reason; gauges for loaded models, VRAM per model and GPU, queue length,
+  slot tokens, warm models, page-cache residency, parked caches, GPU memory /
+  utilisation / temperature, memory of other processes, RAM.
+- `deploy/monitoring/`: docker compose with Prometheus (90 days) and
+  Grafana (anonymous viewer) on 127.0.0.1, host network, dashboard
+  "sallm-server" provisioned (15 panels: requests, failures, cache reuse,
+  tokens/s, p95 request time and queue wait, loads and unloads per hour,
+  loaded-models timeline, VRAM by model, GPU memory and use, queue, parked
+  caches, restored tokens). Verified against a test instance: target up,
+  every panel query returns data; then taken down. Not running.
+- `deploy/check.sh` also checks speech (Kokoro says a sentence, parakeet
+  hears "lazy dog") and `/metrics`.
+
 **M2 — Scheduler**
 - Queues, priorities, pins, eviction, placement, memory estimator; simulator
   and replay of the Ollama logs.
@@ -878,7 +1028,10 @@ Changes in `~/projects/sallm-agent` (uncommitted):
 - Slot save/restore with sliding-window and hybrid models: does it keep the
   checkpoints, and how large are the files?
 - Cold start of NeMo models (parakeet, diarization) on GPU: seconds or tens of
-  seconds? Decides whether they must be pinned.
+  seconds? Decides whether they must be pinned. **Answered (M4):** parakeet
+  10–12 s, diarization 5.6 s, titanet 4.7 s, whisper 4.4 s. Not pinned by
+  default (10-minute keep_alive, as parakeet had); pin parakeet if live
+  transcription waits on it.
 - GPU1 on Gen4 x4: loading weights to it is slower (~8 GB/s). Fine for small
   models; measure for large ones.
 - Who else uses Ollama on this box (Open WebUI, scripts, the `/api/show`

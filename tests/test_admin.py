@@ -274,3 +274,25 @@ def test_evicts_idle_models_when_out_of_memory(env, monkeypatch):
         assert manager.stats.summary()["failed_loads"] == 1
     finally:
         ChatEngine.start = original
+
+
+def test_loading_engine_is_not_another_process(env, monkeypatch):
+    """A child engine still loading (no row with a pid yet) shows as starting."""
+    import os
+
+    _api, admin, _settings, _manager = env
+    gpu = {"index": 0, "name": "RTX", "used": 12 << 30, "total": 16 << 30, "util": 0, "temp": 40,
+           "pids": {111: 9 << 30, 222: 3 << 30}}
+    monkeypatch.setattr("sallm_server.admin.gpu_status", lambda: [dict(gpu, pids=dict(gpu["pids"]))])
+    monkeypatch.setattr("sallm_server.admin.parent_pid", lambda pid: os.getpid() if pid == 111 else 1)
+    [g] = admin.get("/admin/state").json()["gpus"]
+    assert g["starting"] == 9 << 30 and g["others"] == 3 << 30
+
+
+def test_parent_pid_reads_proc():
+    import os
+
+    from sallm_server.admin import parent_pid
+
+    assert parent_pid(os.getpid()) == os.getppid()
+    assert parent_pid(2**30) == 0

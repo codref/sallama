@@ -89,6 +89,9 @@ class ModelSpec:
     # it would clear idle slots on every new task (with --kv-unified), and a
     # cleared slot cannot be parked or kept for its conversation.
     own_slots: bool = False
+    # Speech models (speech.py): which worker backend, and the model it loads.
+    backend: str = ""
+    source: str = ""
 
     def fingerprint(self, engine: str = "") -> str:
         """Identifies the KV layout: a parked cache restores only into an
@@ -215,12 +218,21 @@ class LlamaServer:
     def pid(self) -> int | None:
         return self.proc.pid if self.proc else None
 
+    def argv(self, port: int) -> list[str]:
+        return build_argv(self.spec, self.settings.llama_server, port)
+
+    def env(self) -> dict[str, str]:
+        return {**os.environ, **self.settings.env, **device_env(self.spec.device)[0]}
+
+    def load_failed(self, code: int | None, log_tail: str) -> EngineError:
+        return load_error(self.spec.name, code, log_tail)
+
     async def start(self) -> None:
         self.port = free_port()
-        argv = build_argv(self.spec, self.settings.llama_server, self.port)
+        argv = self.argv(self.port)
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
         self._log_start = self.log_path.stat().st_size if self.log_path.exists() else 0
-        env = {**os.environ, **self.settings.env, **device_env(self.spec.device)[0]}
+        env = self.env()
         started = time.monotonic()
         with open(self.log_path, "ab") as log:
             log.write(f"\n=== start {time.ctime()}: {' '.join(argv)}\n".encode())
@@ -242,7 +254,7 @@ class LlamaServer:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if not self.alive:
-                raise load_error(self.spec.name, self.proc.returncode, self.log_tail(2000))
+                raise self.load_failed(self.proc.returncode, self.log_tail(2000))
             try:
                 resp = await self._client.get("/health", timeout=2.0)
                 if resp.status_code == 200:
