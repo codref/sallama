@@ -200,13 +200,23 @@ class TTS:
         self.engine = TTSEngine(device="cuda:0" if device == "cuda" else device)
         self.engine.synthesize("Ready.")  # loads the English pipeline now, not on the first request
 
-    def speech(self, text: str, voice: str | None, speed: float, language: str | None) -> bytes:
+    def speech(self, text: str, voice: str | None, speed: float, language: str | None,
+               secondary_language: str | None = None, secondary_terms: list | None = None,
+               native_terms: list | None = None) -> bytes:
         voice = voice or self.engine.voice
         if not language:
             # Native Kokoro voices start with their language letter (if_sara: Italian).
             native = self.engine._resolve_voice(voice)
             language = native[0] if len(native) > 2 and native[2] == "_" else None
-        return self.engine.synthesize(text, speed=speed, language_id=language, voice=voice)
+        # Only when asked: an older pawn_core has no secondary_language.
+        extra: dict = {}
+        if secondary_language:
+            extra["secondary_language"] = secondary_language
+            if secondary_terms:
+                extra["secondary_terms"] = secondary_terms
+            if native_terms:
+                extra["native_terms"] = native_terms
+        return self.engine.synthesize(text, speed=speed, language_id=language, voice=voice, **extra)
 
 
 class UnknownVoice(LookupError):
@@ -279,7 +289,9 @@ class XTTS:
             cached = self.latents[name] = (stamp, gpt, emb)
         return cached[1], cached[2]
 
-    def speak(self, text: str, voice: str | None, speed: float, language: str | None) -> bytes:
+    def speak(self, text: str, voice: str | None, speed: float, language: str | None,
+              secondary_language: str | None = None, secondary_terms: list | None = None,
+              native_terms: list | None = None) -> bytes:  # noqa: ARG002 (Kokoro only)
         import io
 
         import numpy as np
@@ -488,7 +500,8 @@ class Handler(BaseHTTPRequestHandler):
             if not text.strip():
                 raise ValueError("input must not be empty")
             audio = self.worker.speech(text, req.get("voice"), float(req.get("speed") or 1.0),
-                                       req.get("language"))
+                                       req.get("language"), req.get("secondary_language"),
+                                       req.get("secondary_terms"), req.get("native_terms"))
             return 200, audio, "audio/wav"
         if path == "/diarize" and family == "diarize":
             wav = to_wav(body, query.get("suffix", ""))

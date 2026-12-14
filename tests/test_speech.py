@@ -247,6 +247,41 @@ def test_speech_endpoint(client):
     assert client.post("/v1/audio/speech", json={"input": "x", "response_format": "midi"}).status_code == 400
 
 
+def test_speech_endpoint_passes_secondary_language(client):
+    r = client.post("/v1/audio/speech", json={"input": "Il deploy", "voice": "if_sara", "response_format": "wav",
+                                              "language": "it", "secondary_language": "en",
+                                              "secondary_terms": ["code"], "native_terms": ["deploy"]})
+    assert r.status_code == 200
+    _, _, req, _ = FakeWorker.instances[-1].calls[-1]
+    assert req["secondary_language"] == "en"
+    assert req["secondary_terms"] == ["code"] and req["native_terms"] == ["deploy"]
+
+
+def test_kokoro_worker_forwards_secondary_language_only_when_set():
+    from sallama.speech_worker import TTS
+
+    calls = []
+
+    class Engine:
+        voice = "af_heart"
+
+        def _resolve_voice(self, v):
+            return v
+
+        def synthesize(self, text, **kw):
+            calls.append(kw)
+            return b"RIFF"
+
+    tts = TTS.__new__(TTS)
+    tts.engine = Engine()
+    tts.speech("Il deploy", "if_sara", 1.0, None, "en")
+    tts.speech("Ciao", "if_sara", 1.0, None)
+    tts.speech("Il code", "if_sara", 1.0, None, "en", ["code"], ["deploy"])
+    assert calls[0] == {"speed": 1.0, "language_id": "i", "voice": "if_sara", "secondary_language": "en"}
+    assert "secondary_language" not in calls[1]
+    assert calls[2]["secondary_terms"] == ["code"] and calls[2]["native_terms"] == ["deploy"]
+
+
 def test_speech_endpoint_mp3(client):
     pytest.importorskip("shutil").which("ffmpeg") or pytest.skip("no ffmpeg")
     r = client.post("/v1/audio/speech", json={"input": "Hi"})  # OpenAI's default format is mp3

@@ -2,7 +2,11 @@
 
 - POST /v1/audio/transcriptions  OpenAI's, multipart. Extras: granularity
   "char" (NeMo character timestamps) and ``duration`` in every JSON reply.
-- POST /v1/audio/speech          OpenAI's, JSON. Extra: ``language``.
+- POST /v1/audio/speech          OpenAI's, JSON. Extra: ``language``,
+                                  ``secondary_language`` (Kokoro: ``en``
+                                  says English words in it/fr/… as English;
+                                  ``secondary_terms`` / ``native_terms``:
+                                  extra words said in English / kept).
 - POST /v1/audio/diarize         not OpenAI's: multipart ``file`` -> who spoke when.
 - POST /v1/audio/voiceprints     not OpenAI's: float32 PCM crops -> speaker embeddings.
 - GET/POST /v1/audio/voices, DELETE /v1/audio/voices/{name}: cloned voices
@@ -366,6 +370,13 @@ def add_routes(app: FastAPI, settings: Settings, store: Store, manager: ModelMan
         model = model_for(str(body.get("model") or ""), "tts")
         requested = requested_device(request, model, body.get("device"))
         req = {"input": text, "voice": body.get("voice"), "speed": speed, "language": body.get("language")}
+        if body.get("secondary_language"):
+            # Kokoro: English words in non-English text said as English.
+            req["secondary_language"] = str(body["secondary_language"])
+            for key in ("secondary_terms", "native_terms"):  # extra words, each way
+                words = body.get(key)
+                if isinstance(words, list) and words:
+                    req[key] = [str(w) for w in words][:2000]
 
         async def call(engine):
             return (await engine.call("/speech", json_body=req)).content
