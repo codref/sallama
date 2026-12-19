@@ -4,7 +4,9 @@ A client of the admin API (Unix socket); it reads and changes nothing else.
 Tabs: Overview (GPUs, RAM, loaded models with queues, warm models, recent
 counts), Models (store, settings, temperature; load/unload/reload/edit/pin/
 pull/delete), Requests (live list, filter by model or client), Config
-(priority rules, pins, scheduler knobs), Logs (server or one model).
+(priority rules, pins, scheduler knobs), Logs (server or one model),
+Congestion (M6: what ran out of GPU memory and why, circuit breakers, safety
+margins, recommendations; b closes a breaker, A applies a recommendation).
 """
 
 from __future__ import annotations
@@ -292,6 +294,7 @@ class SallamaTop(App):
         Binding("3", "tab('requests')", "Requests"),
         Binding("4", "tab('config')", "Config"),
         Binding("5", "tab('logs')", "Logs"),
+        Binding("6", "tab('congestion')", "Congestion"),
         Binding("l", "load", "Load"),
         Binding("u", "unload", "Unload"),
         Binding("r", "reload", "Reload"),
@@ -299,6 +302,8 @@ class SallamaTop(App):
         Binding("P", "pin", "Pin"),
         Binding("a", "add_rule", "Add rule", show=False),
         Binding("x", "remove_rule", "Remove rule", show=False),
+        Binding("b", "reset_breaker", "Close breaker", show=False),
+        Binding("A", "apply_advice", "Apply advice", show=False),
         Binding("p", "pull", "Pull"),
         Binding("d", "delete", "Delete"),
         Binding("q", "quit", "Quit"),
@@ -342,6 +347,16 @@ class SallamaTop(App):
                 with Horizontal(id="logbar"):
                     yield Select([("server", "")], value="", allow_blank=False, id="logsel")
                 yield RichLog(id="log", wrap=False, highlight=False, max_lines=2000)
+            with TabPane("CONGESTION", id="congestion"):
+                yield Static(id="cong_head")
+                yield Static(label("Models, last 24 h", "b closes the selected model's circuit breaker"),
+                             classes="section")
+                yield DataTable(id="cong", cursor_type="row")
+                yield Static(label("Recommendations", "A applies the selected one (moves a model to the CPU)"),
+                             classes="section")
+                yield DataTable(id="advice", cursor_type="row")
+                yield Static(label("Recent events"), classes="section")
+                yield DataTable(id="cevents", cursor_type="row")
         yield Footer()
 
     def on_mount(self) -> None:
@@ -354,6 +369,12 @@ class SallamaTop(App):
             "TIME", "CLIENT", "MODEL", "PRIO", "SLOT", "PROMPT", "REUSED", "WAIT", "TIME", "TOK/S", "RESULT")
         self.query_one("#knobs", DataTable).add_columns("SETTING", "VALUE", "MEANING")
         self.query_one("#rules", DataTable).add_columns("#", "CLIENT", "ADDRESS", "USER AGENT", "MODEL", "CLASS")
+        self.query_one("#cong", DataTable).add_columns(
+            "MODEL", "BREAKER", "FAILED", "OOM", "NO ROOM", "THRASH", "OFFLOAD", "WORK OOM", "SUBST", "CPU",
+            "REFUSED", "EST.ERR", "CLIENTS")
+        self.query_one("#advice", DataTable).add_columns("KIND", "MODEL", "COUNT", "ADVICE")
+        self.query_one("#cevents", DataTable).add_columns("TIME", "REASON", "MODEL", "CLIENT", "DETAIL")
+        self.advice: list[dict] = []
         self.knob_rows: list[str] = []
         self.refresh_state()
         self.refresh_models()
@@ -362,6 +383,7 @@ class SallamaTop(App):
         self.set_interval(1.0, self.refresh_state)
         self.set_interval(5.0, self.refresh_models)
         self.set_interval(2.0, self.refresh_log)
+        self.set_interval(3.0, self.refresh_congestion)
         self.focus_tab("overview")
 
     # ── polling ──────────────────────────────────────────────────────────
@@ -579,6 +601,20 @@ class SallamaTop(App):
              "each conversation keeps its slot; displaced ones are parked (restart chat models to apply)"),
             ("park_min_tokens", str(k.get("park_min_tokens", "-")), "smaller caches are recomputed, not parked"),
             ("load_wait", duration(k["load_wait"]), "a load waits this long for busy models to finish"),
+            # memory congestion (M6)
+            ("on_congestion", k.get("on_congestion", "-"), "when a model cannot load: steps in order, refuse last"),
+            ("substitute_after", duration(k.get("substitute_after")), "wait for busy models before stepping down"),
+            ("substitute_report", k.get("substitute_report", "-"), "a substituted reply names: header (asked) or model"),
+            ("breaker_threshold", str(k.get("breaker_threshold", "-")), "failed loads that refuse a model (0: off)"),
+            ("breaker_window", duration(k.get("breaker_window")), "failed loads count within this window"),
+            ("breaker_cooldown", duration(k.get("breaker_cooldown")), "refused this long, doubling on each reopen"),
+            ("safety_adaptive", "on" if k.get("safety_adaptive") else "off", "free memory kept follows estimate errors"),
+            ("safety_max_gb", f"{k.get('safety_max_gb', 0):g}", "most kept free per GPU beyond the estimate"),
+            ("cpu_kinds", k.get("cpu_kinds") or "none", "kinds that may run on the CPU (unless a model says)"),
+            ("cpu_max_gb", f"{k.get('cpu_max_gb', 0):g}", "largest model that may run on the CPU"),
+            ("auto_demote", k.get("auto_demote", "-"), "congested model to the CPU: off, suggest, apply"),
+            ("auto_demote_threshold", str(k.get("auto_demote_threshold", "-")), "congestion events a day before it"),
+            ("congestion_log_days", str(k.get("congestion_log_days", "-")), "days of congestion events kept on disk"),
         ]
         knobs = self.query_one("#knobs", DataTable)
         row = knobs.cursor_row
@@ -628,6 +664,76 @@ class SallamaTop(App):
     def log_changed(self) -> None:
         self.refresh_log()
 
+    @work(exclusive=True, group="congestion")
+    @_quiet_on_exit
+    async def refresh_congestion(self) -> None:
+        if self.query_one(TabbedContent).active != "congestion":
+            return
+        try:
+            data = await self.admin.call("GET", "/admin/congestion", params={"since": 86400, "recent": 30})
+        except AdminError:
+            return
+        breakers = {b["model"]: b for b in data.get("breakers") or []}
+        head = [label("safety margin"), "  "]
+        head += [Text(", ".join(f"GPU{g} {gib(b)} GB" for g, b in sorted(data.get("safety", {}).items())) or "-",
+                      style=T.TEXT)]
+        reserved = data.get("reserved") or {}
+        head += ["   ", label("speech work reserved"), "  ",
+                 Text(", ".join(f"GPU{g} {gib(b)} GB" for g, b in sorted(reserved.items())) or "none",
+                      style=T.TEXT if reserved else T.MUTED)]
+        open_ = [b for b in breakers.values() if b["state"] != "closed"]
+        head += ["\n", label("breakers"), "  "]
+        head += [Text(", ".join(f"{b['model']} {b['state'].replace('_', '-')}"
+                                + (f" {duration(b['retry_after'])}" if b["state"] == "open" else "")
+                                for b in open_), style=f"bold {T.BAD}") if open_
+                 else Text("all closed", style=T.OK)]
+        if data.get("dropped"):
+            head += ["   ", tag(f"{data['dropped']} events not written", T.WARN)]
+        self.query_one("#cong_head", Static).update(Text.assemble(*head))
+
+        table = self.query_one("#cong", DataTable)
+        row = table.cursor_row
+        table.clear()
+        names = [m["model"] for m in data["models"]] + [k for k in breakers if k not in
+                                                         {m["model"] for m in data["models"]}]
+        by = {m["model"]: m for m in data["models"]}
+        for name in names:
+            m = by.get(name) or {"counts": {}, "clients": {}, "estimate_error": {}}
+            c = m["counts"]
+            b = breakers.get(name)
+            state = Text(b["state"].replace("_", "-"), style=f"bold {T.BAD}") if b else Text("-", style=T.MUTED)
+
+            def n(key, bad=False):
+                v = c.get(key, 0)
+                return Text(str(v) if v else "-", style=(T.BAD if bad else T.WARN) if v else T.MUTED)
+
+            err = max(m["estimate_error"].values(), default=0)
+            clients = ", ".join(f"{k} {v}" for k, v in list(m["clients"].items())[:2]) or "-"
+            table.add_row(name, state, n("oom_failed", True), n("oom_retry"), n("no_room"), n("thrash"),
+                          n("partial_offload"), n("work_oom"), n("substituted"), n("cpu_fallback"),
+                          n("refused", True), Text(f"{err / 1e9:+.1f} GB" if err else "-",
+                                                   style=T.WARN if err > 5e8 else T.MUTED), clients, key=name)
+        if table.row_count:
+            table.move_cursor(row=min(row, table.row_count - 1))
+
+        advice = self.query_one("#advice", DataTable)
+        row = advice.cursor_row
+        advice.clear()
+        self.advice = list(data.get("recommendations") or [])
+        for i, r in enumerate(self.advice):
+            kind = Text(r["kind"], style=f"bold {T.HOT}" if r["kind"] == "demote" else T.TEXT)
+            advice.add_row(kind, r["model"], str(r.get("count", "")), Text(r["text"], style=T.MUTED), key=str(i))
+        if advice.row_count:
+            advice.move_cursor(row=min(row, advice.row_count - 1))
+
+        events = self.query_one("#cevents", DataTable)
+        events.clear()
+        for e in reversed(data.get("recent") or []):
+            what = e["model"] + (f" → {e['partner']}" if e.get("partner") else "")
+            events.add_row(clock(e["at"]), Text(e["reason"], style=T.BAD if e["reason"] in
+                                                ("oom_failed", "load_wait_timeout", "refused") else T.WARN),
+                           what, e.get("client") or "-", Text((e.get("detail") or "")[:90], style=T.MUTED))
+
     # ── actions ──────────────────────────────────────────────────────────
     def action_tab(self, tab: str) -> None:
         self.query_one(TabbedContent).active = tab
@@ -638,6 +744,8 @@ class SallamaTop(App):
             self.refresh_requests()
         elif tab == "config":
             self.refresh_config()
+        elif tab == "congestion":
+            self.refresh_congestion()
 
     @on(TabbedContent.TabActivated)
     def tab_activated(self, event: TabbedContent.TabActivated) -> None:
@@ -645,7 +753,7 @@ class SallamaTop(App):
 
     def focus_tab(self, tab: str | None) -> None:
         target = {"overview": "#loaded", "models": "#store", "requests": "#reqs", "config": "#knobs",
-                  "logs": "#log"}.get(tab or "")
+                  "logs": "#log", "congestion": "#cong"}.get(tab or "")
         if not target:
             return
         try:  # widgets live on the main screen, not on a dialog that may be open
@@ -789,6 +897,52 @@ class SallamaTop(App):
             return
         self.notify("rules saved")
         self.refresh_config()
+
+    def action_reset_breaker(self) -> None:
+        if self.query_one(TabbedContent).active != "congestion":
+            return
+        table = self.query_one("#cong", DataTable)
+        if not table.row_count:
+            return
+        name = table.coordinate_to_cell_key((table.cursor_row, 0)).row_key.value
+
+        def confirmed(yes: bool | None) -> None:
+            if yes:
+                self.congestion_action(f"closing {name}'s breaker", "/admin/congestion/reset", {"model": name})
+
+        self.push_screen(Confirm(f"Close the circuit breaker of {name}? Its next request tries to load it."),
+                         confirmed)
+
+    def action_apply_advice(self) -> None:
+        if self.query_one(TabbedContent).active != "congestion":
+            return
+        table = self.query_one("#advice", DataTable)
+        if not table.row_count:
+            return
+        rec = self.advice[int(table.coordinate_to_cell_key((table.cursor_row, 0)).row_key.value)]
+        if rec.get("kind") != "demote":
+            self.notify("only 'demote' recommendations apply by a key; the others say what to change",
+                        severity="warning")
+            return
+        name = rec["model"]
+
+        def confirmed(yes: bool | None) -> None:
+            if yes:
+                self.congestion_action(f"moving {name} to the CPU", "/admin/congestion/apply", {"model": name})
+
+        self.push_screen(Confirm(f"Move {name} to the CPU for good (device cpu, pinned, saved to the config)?"),
+                         confirmed)
+
+    @work(group="action")
+    async def congestion_action(self, what: str, path: str, payload: dict) -> None:
+        try:
+            await self.admin.call("POST", path, json=payload)
+        except AdminError as exc:
+            self.notify(str(exc), title=f"{what} failed", severity="error", timeout=8)
+            return
+        self.notify(f"{what}: done")
+        self.refresh_congestion()
+        self.refresh_state()
 
     def action_delete(self) -> None:
         name = self.selected()

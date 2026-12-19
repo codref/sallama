@@ -13,6 +13,7 @@ import asyncio
 import json
 import logging
 import sys
+import time
 import urllib.request
 
 from . import gguf, speech
@@ -414,19 +415,84 @@ def cmd_scheduler(args, settings) -> int:
         return 0
     k = client.call("GET", "/admin/scheduler")["knobs"]
     for key, value in k.items():
-        if key in ("min_residency", "cooldown", "load_wait"):
+        if key in ("min_residency", "cooldown", "load_wait", "substitute_after", "breaker_window",
+                   "breaker_cooldown"):
             value = _duration(value)
         elif isinstance(value, bool):
             value = "on" if value else "off"
         elif isinstance(value, float):
             value = f"{value:g}"
-        print(f"{key:18} {value}")
+        print(f"{key:22} {value}")
     st = client.call("GET", "/admin/state")
     for w in st.get("warm") or []:
         parked = w.get("parked")
         cached = "" if w.get("residency") is None else f", weights {100 * w['residency']:.0f}% cached"
         what = f"{parked['tokens']} tokens parked" if parked else "nothing parked"
         print(f"warm: {w['name']} ({what}{cached}, {_duration(w['cooldown_left'])} left)")
+    return 0
+
+
+_REASON_COLUMNS = (("oom_failed", "FAILED"), ("load_wait_timeout", "TIMEOUT"), ("oom_retry", "OOM"),
+                   ("no_room", "NOROOM"), ("thrash", "THRASH"), ("partial_offload", "OFFLOAD"),
+                   ("work_oom", "WORKOOM"), ("substituted", "SUBST"), ("cpu_fallback", "CPU"),
+                   ("refused", "REFUSED"))
+
+
+def _gb(n) -> str:
+    return f"{(n or 0) / 1e9:.1f}"
+
+
+def cmd_congestion(args, settings) -> int:
+    """Memory congestion (M6): what ran out of room, why, and what to change."""
+    client = AdminClient(settings)
+    if args.action == "reset":
+        r = client.call("POST", "/admin/congestion/reset", json={"model": args.model} if args.model else {})
+        print(f"closed: {', '.join(r['closed'])}" if r["closed"] else "no open breaker")
+        return 0
+    if args.action == "apply":
+        if not args.model:
+            raise SystemExit("usage: sallama congestion apply MODEL")
+        r = client.call("POST", "/admin/congestion/apply", json={"model": args.model})
+        gone = f"; unloaded {', '.join(r['unloaded'])}" if r["unloaded"] else ""
+        print(f"{r['model']}: device cpu, pinned (saved to the config){gone}")
+        return 0
+    from .config import parse_keep_alive
+
+    since = parse_keep_alive(args.since, 86400) if args.since else 86400
+    params = {"since": since, "recent": args.events} | ({"model": args.model} if args.model else {})
+    r = client.call("GET", "/admin/congestion", params=params)
+    print(f"memory congestion, last {_duration(since)}")
+    margins = ", ".join(f"GPU{g} {_gb(b)} GB" for g, b in sorted(r.get("safety", {}).items()))
+    reserved = ", ".join(f"GPU{g} {_gb(b)} GB" for g, b in sorted(r.get("reserved", {}).items())) or "none"
+    print(f"safety margin: {margins or '-'}   speech work reserved: {reserved}")
+    for b in r.get("breakers") or []:
+        state = b["state"].replace("_", "-")
+        left = f", {_duration(b['retry_after'])} left" if b["state"] == "open" else ""
+        print(f"breaker {state}: {b['model']} (trip {b['trips']}{left}) {b['reason']}")
+    if not r["models"]:
+        print("no congestion recorded")
+    else:
+        cols = [(k, h) for k, h in _REASON_COLUMNS if any(m["counts"].get(k) for m in r["models"])]
+        width = max(len(m["model"]) for m in r["models"]) + 2
+        print("MODEL".ljust(width) + "".join(h.rjust(9) for _, h in cols) + "  EST.ERR  CLIENTS")
+        for m in r["models"]:
+            err = max(m.get("estimate_error", {}).values(), default=0)
+            clients = ", ".join(f"{c} {n}" for c, n in list(m["clients"].items())[:3]) or "-"
+            print(m["model"].ljust(width) + "".join(str(m["counts"].get(k, 0)).rjust(9) for k, _ in cols)
+                  + f"  {_gb(err):>6}  {clients}")
+    recs = r.get("recommendations") or []
+    if recs:
+        print("recommendations:")
+        for rec in recs:
+            hint = f"  (sallama congestion apply {rec['model']})" if rec.get("kind") == "demote" else ""
+            print(f"  - {rec['text']}{hint}")
+    if args.events and r.get("recent"):
+        print("recent:")
+        for e in r["recent"][-args.events:]:
+            when = time.strftime("%H:%M:%S", time.localtime(e["at"]))
+            who = f" [{e['client']}]" if e.get("client") else ""
+            extra = f" -> {e['partner']}" if e.get("partner") else ""
+            print(f"  {when} {e['reason']:<18} {e['model']}{extra}{who} {e.get('detail', '')}".rstrip())
     return 0
 
 
@@ -561,14 +627,16 @@ def main(argv: list[str] | None = None) -> int:
                        ("reload", "restart a loaded model with its current settings")):
         sub.add_parser(name, help=text).add_argument("model")
     p = sub.add_parser("set", help="change a model setting (saved to the config file)",
-                       description="Keys: device (CUDA0, CUDA1, CUDA0,CUDA1), ctx_size (e.g. 16384 or 16k), "
+                       description="Keys: device (CUDA0, CUDA1, CUDA0,CUDA1, cpu), ctx_size (e.g. 16384 or 16k), "
                                    "parallel, keep_alive (e.g. 30m, -1 = never unload), draft (on/off: "
                                    "speculative decoding with the model's draft layer), extra_args "
-                                   "(put -- before values starting with -). "
+                                   "(put -- before values starting with -). When it cannot be loaded: "
+                                   "substitutes (auto, a list of models, or off), cpu_fallback (on/off), "
+                                   "on_congestion (e.g. substitute,cpu,refuse). "
                                    "Value 'default' (or none) removes the override.")
     p.add_argument("model")
     p.add_argument("key", choices=["device", "ctx_size", "parallel", "keep_alive", "draft", "pin", "priority",
-                                   "extra_args"])
+                                   "extra_args", "substitutes", "cpu_fallback", "on_congestion"])
     p.add_argument("value", nargs="*")
     for name, text in (("pin", "keep a model always loaded (loads it now)"),
                        ("unpin", "let a pinned model unload again")):
@@ -587,9 +655,21 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("scheduler", help="show or change scheduler settings",
                        description="Keys: min_residency, cooldown, load_wait (durations, e.g. 2m), parking, "
                                    "move_to_fit, affinity (on/off), park_ram_gb, page_cache_gb, ram_reserve_gb, "
-                                   "park_min_tokens, default_priority. Value 'default' resets one.")
+                                   "park_min_tokens, default_priority. Memory congestion: on_congestion "
+                                   "(substitute,cpu,refuse), substitute_after, breaker_threshold, breaker_window, "
+                                   "breaker_cooldown, substitute_report (header/model), safety_adaptive, "
+                                   "safety_max_gb, cpu_kinds, cpu_max_gb, auto_demote (off/suggest/apply), "
+                                   "auto_demote_threshold, congestion_log_days. Value 'default' resets one.")
     p.add_argument("key", nargs="?")
     p.add_argument("value", nargs="?")
+    p = sub.add_parser("congestion", help="memory congestion: what ran out of room, why, what to change",
+                       description="show (default): counts per model, circuit breakers, safety margins and "
+                                   "recommendations; reset [MODEL]: close circuit breakers; apply MODEL: move "
+                                   "it to the CPU as recommended (device cpu, pin).")
+    p.add_argument("action", nargs="?", choices=["show", "reset", "apply"], default="show")
+    p.add_argument("model", nargs="?")
+    p.add_argument("--since", default="24h", help="window, e.g. 1h, 30m (default 24h)")
+    p.add_argument("--events", type=int, default=10, help="recent events to list (0: none)")
     p = sub.add_parser("config", help="show the config, or reload it after a hand edit")
     p.add_argument("action", nargs="?", choices=["show", "reload"], default="show")
     sub.add_parser("top", help="terminal UI: monitor and manage")
@@ -608,6 +688,7 @@ def main(argv: list[str] | None = None) -> int:
         "serve": cmd_serve, "pull": cmd_pull, "show": cmd_show, "list": cmd_list, "rm": cmd_rm, "ps": cmd_ps,
         "load": cmd_load, "unload": cmd_unload, "reload": cmd_reload, "set": cmd_set,
         "pin": cmd_pin, "unpin": cmd_pin, "priority": cmd_priority, "scheduler": cmd_scheduler,
+        "congestion": cmd_congestion,
         "config": cmd_config, "top": cmd_top, "engine": cmd_engine, "import-ollama": cmd_import,
     }
     return handler[args.command](args, settings)

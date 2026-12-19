@@ -997,3 +997,107 @@ def test_phase5_knobs(box):
     assert r.status_code == 200 and settings.models["a:7b"].cpu_fallback is False
     admin.post("/admin/scheduler/set", json={"key": "auto_demote", "value": "off"})
     assert settings.scheduler.auto_demote == "off"
+
+
+# ── phase 6: CLI and terminal UI ─────────────────────────────────────────────
+
+def _congested(box_):
+    """A day of congestion: small:1b failing (breaker open, demote due), a:7b and b:7b thrashing."""
+    settings, manager, host = box_
+    _config(settings)
+    manager._ram_reader = lambda: {"available": 100 * GB}
+    for _ in range(3):
+        manager.congestion_event("small:1b", "oom_failed", client="pawn", need={0: 4 * GB})
+    manager.congestion_event("a:7b", "thrash", partner="b:7b")
+    manager.congestion_event("b:7b", "thrash", partner="a:7b")
+    manager.congestion.add("a:7b", "estimate", need={0: 6 * GB}, measured={0: 7 * GB})
+    b = manager.breaker("small:1b")
+    b.state, b.until, b.trips, b.reason = "open", time.time() + 90, 1, "oom_failed: does not fit"
+    return settings, manager, host
+
+
+def test_cli_congestion(box, monkeypatch, capsys):
+    from sallama import cli
+
+    settings, manager, host = _congested(box)
+    admin = TestClient(create_admin_app(settings, manager.store, manager))
+
+    class Client:
+        def __init__(self, _settings):
+            pass
+
+        def call(self, method, path, **kwargs):
+            r = admin.request(method, path, **kwargs)
+            if r.status_code >= 400:
+                raise SystemExit(f"error: {r.json().get('error')}")
+            return r.json()
+
+    monkeypatch.setattr(cli, "AdminClient", Client)
+    argv = ["--config", str(settings.config_path)]
+    assert cli.main([*argv, "congestion"]) == 0
+    out = capsys.readouterr().out
+    assert "memory congestion, last 24h00m" in out
+    assert "breaker open: small:1b (trip 1, " in out
+    assert "FAILED" in out and "THRASH" in out and "WORKOOM" not in out  # only columns with counts
+    line = next(l for l in out.splitlines() if l.startswith("small:1b"))
+    assert "3" in line and "pawn 3" in line
+    assert "a:7b and b:7b evicted each other 2 times" in out
+    assert "(sallama congestion apply small:1b)" in out
+    assert "recent:" in out and "oom_failed" in out
+    assert cli.main([*argv, "congestion", "reset", "small:1b"]) == 0
+    assert "closed: small:1b" in capsys.readouterr().out and manager.breakers == {}
+    assert cli.main([*argv, "congestion", "apply", "small:1b"]) == 0
+    assert "small:1b: device cpu, pinned" in capsys.readouterr().out
+    assert "device: cpu" in settings.config_path.read_text()
+    assert cli.main([*argv, "congestion", "show", "a:7b", "--since", "1m", "--events", "0"]) == 0
+    out = capsys.readouterr().out
+    assert "last 60s" in out and "small:1b" not in out and "recent:" not in out
+
+
+def test_tui_congestion_tab(box, monkeypatch):
+    import httpx
+    from textual.widgets import TabbedContent
+
+    from sallama.tui import Confirm, SallamaTop
+
+    settings, manager, host = _congested(box)
+    monkeypatch.setattr("sallama.admin.gpu_status", host.read)  # not the real nvidia-smi, once a second
+    transport = httpx.ASGITransport(app=create_admin_app(settings, manager.store, manager))
+
+    async def go():
+        app = SallamaTop(settings, transport=transport)
+        async with app.run_test(size=(160, 40)) as pilot:
+            async def until(cond, what, timeout=30.0):  # textual is slow on a busy box
+                deadline = asyncio.get_running_loop().time() + timeout
+                while not cond():
+                    assert asyncio.get_running_loop().time() < deadline, f"timed out: {what}"
+                    await pilot.pause(0.05)
+
+            await pilot.press("6")
+            await until(lambda: app.query_one(TabbedContent).active == "congestion", "tab")
+            cong, advice = app.query_one("#cong"), app.query_one("#advice")
+            await until(lambda: cong.row_count == 3 and advice.row_count >= 2, "tables filled")
+            assert app.query_one("#cevents").row_count == 5
+            assert app.advice[0]["kind"] == "demote" and app.advice[0]["model"] == "small:1b"
+            keys = [cong.coordinate_to_cell_key((i, 0)).row_key.value for i in range(cong.row_count)]
+            assert keys[0] == "small:1b"  # failures first
+            cong.focus()
+            cong.move_cursor(row=0)
+            await pilot.press("b")
+            await until(lambda: isinstance(app.screen, Confirm) and app.screen.query("#yes"), "confirm close")
+            await pilot.click("#yes")
+            await until(lambda: manager.breakers == {} and not isinstance(app.screen, Confirm), "breaker closed")
+            await until(lambda: advice.row_count >= 1, "advice back")
+            await pilot.pause(0.5)  # let the click's last events drain: they would answer the next dialog
+            advice.focus()
+            advice.move_cursor(row=0)
+            await pilot.press("A")
+            await until(lambda: isinstance(app.screen, Confirm) and app.screen.query("#yes"), "confirm apply")
+            await pilot.click("#yes")
+            await until(lambda: settings.models.get("small:1b") is not None
+                        and settings.models["small:1b"].device == "cpu", "moved to the CPU")
+            await pilot.press("4")
+            await until(lambda: app.query_one("#knobs").row_count == 24, "knobs with congestion rows")
+
+    asyncio.run(go())
+    assert only(manager, "demoted_cpu").detail == "by admin: device cpu, pin on"

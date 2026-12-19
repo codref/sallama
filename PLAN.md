@@ -1249,6 +1249,36 @@ Exit:
   unloaded, reloaded on the CPU as a pin, zero GPU memory) and
   automatically; knobs. 209 tests pass.
 
+**M6 progress (2026-12-19): phase 6 built; M6 complete, not deployed.**
+- CLI `sallama congestion [show|reset|apply] [MODEL] [--since 24h]
+  [--events 10]`: safety margin and reserved speech work per GPU, open
+  breakers, counts per model (only the columns with events), estimate
+  error, top clients, recommendations (with the command that applies a
+  demote), recent events. `reset` closes breakers, `apply` moves a model to
+  the CPU. `sallama set` takes `substitutes`, `cpu_fallback`,
+  `on_congestion`; `sallama scheduler` lists and explains the new keys.
+- TUI: a CONGESTION tab (key 6): header with margins, reserved work and
+  breakers; a table per model (breaker state, failures, OOM retries, no
+  room, thrash, offload, work OOM, substituted, CPU, refused, estimate
+  error, clients); recommendations (`A` applies a demote, after a
+  confirmation); recent events. `b` closes the selected model's breaker.
+  The Config tab lists the 13 congestion knobs with what each means, and
+  `e` edits them as before.
+- README: what happens when a model does not fit, the new commands and
+  config keys.
+- Tests: the CLI against the admin API (columns, breakers, hints, reset,
+  apply, window and model filter); the TUI tab headless (tables fill,
+  breaker closed and demote applied by keys, knobs listed). 211 tests pass.
+  A test fix worth knowing: a pilot click's trailing events can answer the
+  next dialog if it opens at once; the test lets them drain first.
+- Exit check against the plan: in the simulator, a model that does not fit
+  ends served, substituted, on the CPU, or refused with a clear 503 (no
+  bare 500), and with a step available it no longer waits `load_wait`;
+  every congestion event is in metrics and `/admin/congestion`. Still to do
+  on the box: deploy, replay the request log (`bench/replay.py`), run
+  `deploy/check.sh`, and confirm llama-server starts with `--device none`
+  and no CUDA context.
+
 **Later, only if the numbers ask for it**: vLLM engine for safetensors models
 with high concurrency; MoE expert offload with ik_llama.cpp for
 `qwen4:35b-a3b`.

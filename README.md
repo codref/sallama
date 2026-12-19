@@ -154,8 +154,10 @@ uv run sallama top
 Overview (GPUs, RAM, loaded models with queue, class, cache reuse and speed;
 warm models with parked caches), Models (hot/warm/cold; load, unload, reload,
 edit, pin with `P`, pull, delete), Requests (live list, filter by model or
-client), Config (priority rules, pins, scheduler settings) and Logs. The same
-actions as commands, for scripts:
+client), Config (priority rules, pins, scheduler settings), Logs and
+Congestion (what ran out of GPU memory and why, circuit breakers, safety
+margins, recommendations; `b` closes a breaker, `A` applies a
+recommendation). The same actions as commands, for scripts:
 
 ```bash
 uv run sallama set gemma4:e4b-it-qat ctx_size 16k
@@ -164,6 +166,8 @@ uv run sallama pin qwen3-embedding:0.6b          # always loaded, never evicted
 uv run sallama priority add --client pawn-memory batch
 uv run sallama priority set --model qwen3-embedding:0.6b batch
 uv run sallama scheduler cooldown 1h             # show all: `scheduler`
+uv run sallama congestion                        # last 24 h; --since 1h, show MODEL
+uv run sallama congestion apply qwen3-embedding:0.6b   # move it to the CPU, as recommended
 uv run sallama config
 ```
 
@@ -177,6 +181,23 @@ worth keeping (reload cost × recent use ÷ memory freed); pinned, busy and
 just-loaded models stay. Unloading a chat model saves its slots' prompt
 caches to `/dev/shm` and loading it again restores them, so conversations keep
 their cache (kept 30 min; across server restarts too).
+
+**When a model does not fit.** Every time a load meets the limits of GPU
+memory the server records why (needed and free memory per GPU when it
+decided and when the engine failed, what it unloaded, what stood in the way,
+memory held by other processes, estimate vs measured), in
+`~/.local/share/sallama/congestion/` and `sallama_congestion_total`. Running
+speech requests reserve the memory they will grow to, and the margin kept
+free follows how far recent estimates were off. Then, in the order of
+`on_congestion`: **substitute** (an already loaded model listed in the
+model's `substitutes`, or `auto`: same architecture, not larger; checked for
+context window, vision and tools; reported in `X-Sallama-Served-By`),
+**cpu** (models allowed on the CPU: embeddings up to 2 GB by default, or
+`cpu_fallback: true`), **refuse** (503 with `Retry-After`). A model whose
+loads keep failing is refused at once by its circuit breaker for a while,
+and one that keeps meeting congestion is recommended for the CPU
+(`auto_demote: suggest`; `apply` moves it). On the CPU a model holds no GPU
+memory at all.
 
 Speculative decoding is on for models that ship a draft model (gemma4:26b:
 ~1.5x faster); `sallama set <model> draft off` disables it.
@@ -213,7 +234,12 @@ scheduler:
   cooldown: 30m             # parked caches and warm weights kept this long
   park_ram_gb: 16
   page_cache_gb: 48
+  on_congestion: substitute,cpu,refuse
+  breaker_threshold: 3      # failed loads in breaker_window (10m) refuse it for breaker_cooldown (60s)
+  auto_demote: suggest      # off, suggest, apply
 ```
+Per model, when it cannot be loaded: `substitutes: auto` (or a list),
+`cpu_fallback: true`, `on_congestion: refuse`.
 
 Chat models default to GPU0, 32k context shared by 2 slots, 8-bit KV cache;
 over 13 GB, both GPUs (more spills to RAM). Embedding models: GPU1, 8k.
