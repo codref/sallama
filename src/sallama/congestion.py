@@ -66,6 +66,7 @@ class Event:
     free: dict[int, int] = field(default_factory=dict)
     other: dict[int, int] = field(default_factory=dict)  # held by processes sallama did not start
     free_at_failure: dict[int, int] = field(default_factory=dict)  # free per GPU when the engine failed
+    reserved: dict[int, int] = field(default_factory=dict)  # speech working memory counted as taken
     victims: list[str] = field(default_factory=list)
     blocked: list[str] = field(default_factory=list)  # in the way but kept (pinned, busy, too new)
     partner: str = ""  # evicted_for: the model it made room for; thrash: the other model
@@ -79,7 +80,7 @@ class Event:
     @classmethod
     def from_dict(cls, d: dict) -> "Event":
         kw = {k: d[k] for k in cls.__dataclass_fields__ if k in d}
-        for k in ("need", "free", "other", "free_at_failure", "measured"):
+        for k in ("need", "free", "other", "free_at_failure", "reserved", "measured"):
             if k in kw:
                 kw[k] = {int(g): int(b) for g, b in kw[k].items()}
         return cls(**kw)
@@ -94,6 +95,22 @@ class CongestionLog:
         self.estimate_error: dict[tuple[str, int], int] = {}  # (model, gpu): measured - estimate, last load
         self.dropped = 0  # events not written (file cap, disk errors)
         self._pruned_day = ""
+        # The last day back from disk, so what depends on recent events (the
+        # adaptive safety margin) survives a restart.
+        for e in self.history(time.time() - 86400):
+            self.recent.append(e)
+
+    def estimate_errors(self, gpu: int, since: float, limit: int) -> list[int]:
+        """How much the last ``limit`` estimates on ``gpu`` were low (bytes,
+        0 when they were high enough), newest last; models that spill to RAM
+        by design left out."""
+        out = []
+        for e in reversed(self.recent):
+            if e.at < since or len(out) >= limit:
+                break
+            if e.reason == "estimate" and gpu in e.measured and not e.detail:
+                out.append(max(0, e.measured[gpu] - e.need.get(gpu, 0)))
+        return out[::-1]
 
     # ── writing ──────────────────────────────────────────────────────────
     def record(self, event: Event) -> Event:

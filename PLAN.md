@@ -1096,6 +1096,40 @@ Exit:
 - Not yet: the race has not been seen on the box with this logging; next is
   running it there and reading `/admin/congestion` before phase 2.
 
+**M6 progress (2026-12-19): phase 2 built, not deployed.**
+- Speech working memory: `audio.run` reserves `work_need(model, seconds)`
+  on the worker's GPU for as long as the request runs
+  (`manager.reserve_work`). `outstanding_work` counts what is reserved but
+  not yet visible in nvidia-smi: reserved minus how far the worker grew
+  above its idle size (`base_vram`, measured a second after load; unknown
+  means the whole reservation counts). `_make_room` and `speech_options`
+  take free memory from `free_for_decision`, which subtracts it, so a model
+  loading during a long transcription goes elsewhere or makes room instead
+  of taking the memory the transcription is about to use. The decision and
+  its events carry `reserved`. Nothing is reserved before the first
+  measurement of a model's work (`work_need` is None).
+- Adaptive margin: `manager.safety(gpu)` is the 90th percentile of how much
+  the last 20 estimates on that GPU (within 24 h) were low, between 256 MB
+  and `safety_max_gb` (default 2). Estimates that were high count as 0;
+  models whose weights are larger than their cards (spill by design) are
+  left out. Accurate loads push old errors out, so it falls back. The
+  congestion log reloads the last day from disk at start, so the margin
+  survives a restart. Knobs `safety_adaptive` (default on), `safety_max_gb`.
+  The spill check of `estimate` itself keeps the fixed 256 MB.
+- `/metrics`: `sallama_safety_margin_bytes{gpu}`,
+  `sallama_speech_work_reserved_bytes{gpu}`; `/admin/congestion` adds
+  `safety` and `reserved` per GPU.
+- Tests: a reservation moves a 10 GB load to the other GPU and the
+  transcription then reaches its peak (without it, the load takes the GPU
+  and the work runs out of memory); outstanding work shrinks as the worker
+  grows; the margin follows errors, caps, falls back, ignores spills and
+  over-estimates, survives a restart, makes a load evict by estimate instead
+  of failing in the engine; knobs and metrics; a real speech request holds
+  its reservation while it runs and releases it. 178 tests pass.
+- Caveat: the reservation starts once the request holds its slot, so a load
+  decided in the instant between the worker's placement and its first call
+  does not see it.
+
 **Later, only if the numbers ask for it**: vLLM engine for safetensors models
 with high concurrency; MoE expert offload with ik_llama.cpp for
 `qwen4:35b-a3b`.

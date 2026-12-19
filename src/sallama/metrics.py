@@ -114,6 +114,12 @@ def render(manager, gpus: list[dict], ram: dict) -> str:
                  [({"model": m, "gpu": g}, b) for (m, g), b in sorted(cg.estimate_error.items())])
         w.family("congestion_dropped_total", "counter", "Congestion events not written to disk.",
                  [({}, cg.dropped)])
+        w.family("safety_margin_bytes", "gauge",
+                 "GPU memory kept free beyond the estimate (adaptive: what recent estimates missed by).",
+                 [({"gpu": g}, b) for g, b in sorted(manager.safety_margins(gpus).items())])
+        w.family("speech_work_reserved_bytes", "gauge",
+                 "Working memory of running speech requests counted as taken but not used yet.",
+                 [({"gpu": g}, b) for g, b in sorted(manager.outstanding_work(gpus).items())])
 
     # ── loaded models ────────────────────────────────────────────────────
     loaded, vram, inflight, queue, slot_tokens = [], [], [], [], []

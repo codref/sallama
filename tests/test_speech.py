@@ -714,3 +714,27 @@ def test_command_models_are_never_the_default(setup):
     assert speech.resolve(store, "", "stt").name.display == PARAKEET
     assert speech.resolve(store, "medium", "stt").name.display == "stt/whisper-medium:latest"
     assert speech.resolve(store, "stt/faster-whisper-medium", "stt").name.display == "stt/faster-whisper-medium:latest"
+
+
+def test_running_request_reserves_its_working_memory(setup):
+    """M6: while a long request runs on a GPU, the memory it will grow to
+    counts as taken; released when it ends."""
+    settings, store, _ = setup
+    seen = []
+
+    class Watching(FakeWorker):
+        async def call(self, path, **kw):
+            seen.append({k: dict(l.work_reserved) for k, l in manager._loaded.items()})
+            return await super().call(path, **kw)
+
+    manager = ModelManager(settings, store, engine_factory=Watching)
+    manager._gpu_reader = lambda: _gpus(free1=12, free0=12)
+    name = speech.resolve(store, "diarize/nemotron-3", "diarize", {}).name.display
+    manager.record_work(name, 900, 3 * 10**9)
+    with TestClient(create_app(settings, store, manager)) as c:
+        r = c.post("/v1/audio/diarize", files={"file": ("m.wav", b"SECONDS=900", "audio/wav")})
+        assert r.status_code == 200 and r.headers["X-Sallama-Device"] != "cpu"
+    [during] = seen
+    [(key, reserved)] = during.items()
+    assert key.startswith(name) and sum(reserved.values()) == manager.work_need(name, 900)
+    assert all(not l.work_reserved for l in manager._loaded.values())  # released

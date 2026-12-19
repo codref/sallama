@@ -278,3 +278,131 @@ def test_admin_and_metrics(box):
     assert 'sallama_congestion_total{model="a:7b",reason="oom_failed"} 1' in text
     assert 'sallama_estimate_error_bytes{model="a:7b",gpu="0"} 4000000000' in text
     assert "reason=\"estimate\"" not in text
+
+
+# ── phase 2: speech working memory is reserved ───────────────────────────────
+
+def _busy_worker(manager, host):
+    """small:1b stands in for a speech worker on GPU0 (4 GB idle)."""
+    loaded = manager._loaded["small:1b"]
+    loaded.base_vram = {0: 4 * GB}
+    return loaded
+
+
+@pytest.mark.parametrize("reserve", [True, False])
+def test_reserved_work_steers_a_load_away(box, reserve):
+    settings, manager, host = box
+    settings.scheduler.move_to_fit = True
+
+    async def go():
+        await manager.load("small:1b")
+        worker = _busy_worker(manager, host)
+        async with manager.use("small:1b"):  # a long transcription running
+            with manager.reserve_work(worker, 6 * GB if reserve else None):
+                await manager.load("b:7b")  # 10 GB; GPU0 shows 12 GB free
+                placed = manager._loaded["b:7b"].spec.device
+                try:
+                    host.grow(worker.engine.pid, 0, 6 * GB)  # the transcription reaches its peak
+                    grew = True
+                except OutOfMemory:
+                    grew = False
+        return placed, grew
+
+    placed, grew = run(manager, go)
+    if reserve:
+        assert placed == "CUDA1" and grew  # kept off the GPU the work needs
+        assert manager._decision["b:7b"]["reserved"] == {0: 6 * GB}
+    else:
+        assert placed == "CUDA0" and not grew  # the old behaviour: the work runs out of memory
+
+
+def test_outstanding_work_shrinks_as_the_worker_grows(box):
+    settings, manager, host = box
+
+    async def go():
+        await manager.load("small:1b")
+        worker = _busy_worker(manager, host)
+        with manager.reserve_work(worker, 6 * GB):
+            assert manager.outstanding_work(host.read()) == {0: 6 * GB}
+            host.grow(worker.engine.pid, 0, 4 * GB)
+            assert manager.outstanding_work(host.read()) == {0: 2 * GB}
+            host.grow(worker.engine.pid, 0, 3 * GB)  # beyond the reservation
+            assert manager.outstanding_work(host.read()) == {}
+            free, reserved = manager.free_for_decision(host.read())
+            assert reserved == {} and free[0] == 16 * GB - 11 * GB - SAFETY
+            worker.base_vram = {}  # idle size unknown: the whole reservation counts
+            assert manager.outstanding_work(host.read()) == {0: 6 * GB}
+        assert manager.outstanding_work(host.read()) == {}
+        cpu = manager._loaded["small:1b"]
+        cpu.spec.device = "cpu"
+        with manager.reserve_work(cpu, 6 * GB):  # on the CPU: no GPU memory reserved
+            assert cpu.work_reserved == {}
+
+    run(manager, go)
+
+
+# ── phase 2: the safety margin adapts ────────────────────────────────────────
+
+def _estimates(manager, errors, gpu=0, detail=""):
+    for err in errors:
+        manager.congestion.add("m", "estimate", need={gpu: 4 * GB}, measured={gpu: 4 * GB + err}, detail=detail)
+
+
+def test_safety_margin_follows_estimate_errors(box):
+    settings, manager, host = box
+    assert manager.safety(0) == SAFETY  # nothing learnt
+    _estimates(manager, [GB])
+    assert manager.safety(0) == GB and manager.safety(1) == SAFETY  # per GPU
+    _estimates(manager, [5 * GB])
+    assert manager.safety(0) == settings.scheduler.safety_max_bytes  # capped
+    _estimates(manager, [0] * 18)  # estimates hold again: the outliers fall out of the 90th percentile
+    assert manager.safety(0) == SAFETY
+    _estimates(manager, [-GB] * 5)  # too high is not a reason to keep more free
+    assert manager.safety(0) == SAFETY
+    _estimates(manager, [8 * GB] * 20, gpu=1, detail="spills to RAM by design")
+    assert manager.safety(1) == SAFETY  # by design, not an error
+    _estimates(manager, [GB] * 3)
+    settings.scheduler.safety_adaptive = False
+    assert manager.safety(0) == SAFETY
+
+
+def test_safety_margin_changes_the_decision(box):
+    settings, manager, host = box
+
+    async def go():
+        await manager.load("a:7b")  # 10 GB on GPU0: 6 GB left
+        await manager.load("small:1b")  # 4 GB fits with the 256 MB margin
+        await manager.unload("small:1b")
+        settings.scheduler.safety_max_bytes = 3 * GB
+        _estimates(manager, [5 * GB // 2] * 3)  # estimates were 2.5 GB low lately
+        await manager.load("small:1b")  # 6 GB - 2.5 GB margin < 4 GB: makes room first
+        return sorted(manager._loaded)
+
+    assert run(manager, go) == ["small:1b"]
+    assert "oom_retry" not in reasons(manager)  # by estimate, before the engine failed
+    assert only(manager, "evicted_for").model == "a:7b"
+
+
+def test_safety_margin_survives_a_restart(box):
+    settings, manager, host = box
+    _estimates(manager, [GB] * 3)
+    again = ModelManager(settings, manager.store, engine_factory=host.engine, gpu_reader=host.read)
+    assert again.safety(0) == GB
+
+
+def test_phase2_knobs_and_metrics(box):
+    settings, manager, host = box
+    settings.config_path = settings.home / "config.yaml"
+    _estimates(manager, [GB] * 3)
+    admin = TestClient(create_admin_app(settings, manager.store, manager))
+    r = admin.post("/admin/scheduler/set", json={"key": "safety_max_gb", "value": "0.5"})
+    assert r.status_code == 200 and r.json()["knobs"]["safety_max_gb"] == 0.5
+    assert manager.safety(0) == 5 * 10**8
+    data = admin.get("/admin/congestion").json()
+    assert data["safety"] == {"0": 5 * 10**8, "1": SAFETY} and data["reserved"] == {}
+    admin.post("/admin/scheduler/set", json={"key": "safety_adaptive", "value": "off"})
+    assert manager.safety(0) == SAFETY
+    with TestClient(create_app(settings, manager.store, manager)) as api:
+        text = api.get("/metrics").text
+    assert f'sallama_safety_margin_bytes{{gpu="0"}} {SAFETY}' in text
+    assert "sallama_speech_work_reserved_bytes" in text

@@ -199,8 +199,12 @@ def add_routes(app: FastAPI, settings: Settings, store: Store, manager: ModelMan
                     stop = asyncio.Event()
                     on_gpu = seconds > 0 and where.lower() != "cpu"
                     watcher = asyncio.create_task(watch_vram(lease.engine.pid if on_gpu else None, stop))
+                    # M6: the memory this request will grow to is taken from now on,
+                    # so a model loading meanwhile does not count on it.
+                    expected = manager.work_need(name, seconds) if on_gpu else None
                     try:
-                        result = await call(lease.engine)
+                        with manager.reserve_work(lease.loaded, expected):
+                            result = await call(lease.engine)
                     finally:
                         stop.set()
                         seen = await watcher

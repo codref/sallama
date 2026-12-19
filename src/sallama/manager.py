@@ -56,7 +56,9 @@ from .store import Model, Store
 log = logging.getLogger(__name__)
 
 TAU = 600.0  # seconds: request rate and "served recently" fade over this
-SAFETY = 256 * 2**20  # per GPU, kept free beyond the estimate
+SAFETY = 256 * 2**20  # per GPU, kept free beyond the estimate (the floor when adaptive)
+ESTIMATE_SAMPLES = 20  # recent estimate errors per GPU the adaptive margin looks at
+ESTIMATE_WINDOW = 24 * 3600
 PREFILL_S_PER_TOKEN = 0.0002  # rebuilding a lost prompt cache (gemma4:26b: 28k tokens ≈ 4.7 s)
 DISK_BYTES_S = 2.5e9  # reading weights that left the page cache
 SPILL_SHARE = 0.8  # of a card, for a model that spills to RAM anyway
@@ -123,6 +125,10 @@ class Loaded:
     slots: list[SlotState] = field(default_factory=list)  # with session affinity only
     parks: int = 0  # slots parked to make room for another conversation
     restores: int = 0  # conversations whose parked cache came back
+    # Speech (M6): GPU memory per GPU with no request running (measured a
+    # second after load), and working memory reserved by requests running.
+    base_vram: dict[int, int] = field(default_factory=dict)
+    work_reserved: dict[int, int] = field(default_factory=dict)
 
     @property
     def key(self) -> str:
@@ -359,8 +365,14 @@ class ModelManager:
             return
         gpus = await asyncio.to_thread(self._gpu_reader)
         used = {g["index"]: g["pids"][pid] for g in gpus if pid in g.get("pids", {})}
+        loaded = self._loaded.get(key)
+        if used and loaded is not None and loaded.engine is engine and not loaded.inflight:
+            loaded.base_vram = dict(used)
         if used and estimated:
-            self.congestion.add(key, "estimate", device=spec.device or "", need=dict(estimated), measured=used)
+            totals = {g["index"]: g["total"] for g in gpus}
+            spill = self._spills(spec, loaded.model, totals) if loaded is not None else False
+            self.congestion.add(key, "estimate", device=spec.device or "", need=dict(estimated), measured=used,
+                                detail="spills to RAM by design" if spill else "")
         if used:
             self.measured[self._measure_key(spec)] = used
             await asyncio.to_thread(self._write_measured)
@@ -441,7 +453,7 @@ class ModelManager:
             need = need or 0
         if need is None or not gpus:
             return [placement_of(i) for i in order] + tail
-        free = {g["index"]: g["total"] - g["used"] - SAFETY for g in gpus}
+        free, _ = self.free_for_decision(gpus)
         fits, rest = [], []
         for i in order:
             placement = placement_of(i)
@@ -628,7 +640,7 @@ class ModelManager:
     def _decided(self, key: str) -> dict:
         """Fields of the last placement decision for ``key``, for an event."""
         d = self._decision.get(key) or {}
-        return {k: d[k] for k in ("device", "need", "free", "other", "blocked") if d.get(k)}
+        return {k: d[k] for k in ("device", "need", "free", "other", "reserved", "blocked") if d.get(k)}
 
     async def _evict_for(self, victim: str, key: str) -> bool:
         """Unload ``victim`` to make room for ``key``; record it, and a
@@ -651,14 +663,83 @@ class ModelManager:
         layers = offload() if callable(offload) else None
         if not layers or layers[0] >= layers[1]:
             return
-        totals = (self._decision.get(key) or {}).get("totals") or {}
-        target = devices_of(spec.device, len(totals) or 2)
-        room = sum(totals.get(d, 0) for d in target) - SAFETY * len(target)
-        size = sum(self._file_size(p) for p in self.weight_files(model)) or model.size
-        if totals and size >= room:
+        if self._spills(spec, model, (self._decision.get(key) or {}).get("totals") or {}):
             return  # spills by design
         self.congestion_event(key, "partial_offload", **self._decided(key),
                               detail=f"{layers[0]}/{layers[1]} layers on GPU")
+
+    def _spills(self, spec: ModelSpec, model: Model, totals: dict[int, int]) -> bool:
+        """Weights larger than the cards they go to: llama-server puts the
+        rest in RAM by design (not congestion; not an estimate error)."""
+        if not totals or spec.kind in speech.FAMILIES:
+            return False
+        target = devices_of(spec.device, len(totals))
+        room = sum(totals.get(d, 0) for d in target) - SAFETY * len(target)
+        return (sum(self._file_size(p) for p in self.weight_files(model)) or model.size) >= room
+
+    # ── memory margins (M6 phase 2) ──────────────────────────────────────
+    def safety(self, gpu: int) -> int:
+        """Bytes kept free on ``gpu`` beyond the estimate. Adaptive: the 90th
+        percentile of how much recent estimates were low on that GPU, between
+        ``SAFETY`` and ``safety_max_gb``; it falls back as estimates hold."""
+        sch = self.settings.scheduler
+        if not sch.safety_adaptive:
+            return SAFETY
+        errors = self.congestion.estimate_errors(gpu, time.time() - ESTIMATE_WINDOW, ESTIMATE_SAMPLES)
+        if not errors:
+            return SAFETY
+        errors.sort()
+        p90 = errors[max(0, math.ceil(0.9 * len(errors)) - 1)]
+        return int(min(max(SAFETY, sch.safety_max_bytes), max(SAFETY, p90)))
+
+    def safety_margins(self, gpus: list[dict]) -> dict[int, int]:
+        return {g["index"]: self.safety(g["index"]) for g in gpus}
+
+    @contextlib.contextmanager
+    def reserve_work(self, loaded: Loaded, nbytes: int | None):
+        """While a speech request runs, count the working memory it is
+        expected to reach as taken on its GPU(s), even before it grows."""
+        devs = [] if not nbytes or (loaded.spec.device or "").lower() == "cpu" else devices_of(loaded.spec.device)
+        share = (nbytes or 0) // max(1, len(devs))
+        for d in devs:
+            loaded.work_reserved[d] = loaded.work_reserved.get(d, 0) + share
+        try:
+            yield
+        finally:
+            for d in devs:
+                left = loaded.work_reserved.get(d, 0) - share
+                if left > 0:
+                    loaded.work_reserved[d] = left
+                else:
+                    loaded.work_reserved.pop(d, None)
+
+    def outstanding_work(self, gpus: list[dict], exclude: str | None = None) -> dict[int, int]:
+        """Per GPU: working memory reserved by running speech requests that
+        has not shown up in nvidia-smi yet (reserved minus what the worker
+        grew above its idle size)."""
+        out: dict[int, int] = {}
+        for key, item in self._loaded.items():
+            if key == exclude or not item.work_reserved:
+                continue
+            pid = getattr(item.engine, "pid", None)
+            for g in gpus:
+                d = g["index"]
+                reserved = item.work_reserved.get(d, 0)
+                if not reserved:
+                    continue
+                used = g.get("pids", {}).get(pid, 0) if pid else 0
+                grown = max(0, used - item.base_vram[d]) if d in item.base_vram else 0
+                if reserved > grown:
+                    out[d] = out.get(d, 0) + reserved - grown
+        return out
+
+    def free_for_decision(self, gpus: list[dict], exclude: str | None = None) -> tuple[dict[int, int], dict[int, int]]:
+        """(free bytes per GPU after the margin and the outstanding speech
+        work, that outstanding work)."""
+        reserved = self.outstanding_work(gpus, exclude)
+        free = {g["index"]: g["total"] - g["used"] - self.safety(g["index"]) - reserved.get(g["index"], 0)
+                for g in gpus}
+        return free, reserved
 
     async def _make_room(self, model: Model, spec: ModelSpec, priority: str,
                          fixed: bool = False) -> tuple[ModelSpec, bool]:
@@ -671,7 +752,7 @@ class ModelManager:
         if not gpus:
             return spec, False  # no GPU readings: rely on the out-of-memory retry
         now = time.time()
-        free = {g["index"]: g["total"] - g["used"] - SAFETY for g in gpus}
+        free, reserved = self.free_for_decision(gpus, exclude=key)
         other = self._other_vram(gpus)
         totals = {g["index"]: g["total"] for g in gpus}
         residents = self.residents(gpus, exclude=key)
@@ -684,13 +765,13 @@ class ModelManager:
                 if auto:
                     log.info("placing %s on %s: fits there without unloading anything", key, option.device)
                 self._decision[key] = {"device": option.device or "", "need": need, "free": free, "other": other,
-                                       "totals": totals, "at": now}
+                                       "reserved": reserved, "totals": totals, "at": now}
                 return option, auto
             if first is None:
                 first = (option, auto, choice, need)
         option, auto, choice, need = first
         self._decision[key] = {"device": option.device or "", "need": need, "free": free, "other": other,
-                               "totals": totals, "blocked": list(choice.blocked), "at": now}
+                               "reserved": reserved, "totals": totals, "blocked": list(choice.blocked), "at": now}
         for victim in choice.victims:
             log.info("unloading %s to make room for %s (%s)", victim, key, priority)
             await self._evict_for(victim, key)

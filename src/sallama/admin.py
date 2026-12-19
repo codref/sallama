@@ -118,7 +118,8 @@ def create_admin_app(settings: Settings, store: Store, manager: ModelManager) ->
             "page_cache_gb": sch.page_cache_bytes / 1e9, "ram_reserve_gb": sch.ram_reserve_bytes / 1e9,
             "move_to_fit": sch.move_to_fit, "load_wait": sch.load_wait,
             "affinity": sch.affinity, "park_min_tokens": sch.park_min_tokens,
-            "congestion_log_days": sch.congestion_log_days,
+            "congestion_log_days": sch.congestion_log_days, "safety_adaptive": sch.safety_adaptive,
+            "safety_max_gb": sch.safety_max_bytes / 1e9,
             "default_priority": settings.default_priority,
         }
 
@@ -277,7 +278,11 @@ def create_admin_app(settings: Settings, store: Store, manager: ModelManager) ->
         recent events, estimate error and recommendations (M6)."""
         start = time.time() - max(1.0, since)
         data = await asyncio.to_thread(manager.congestion.summary, start, model, max(1, min(recent, 1000)))
-        return {**data, "window": since, "totals_since_start": [
+        gpus = await asyncio.to_thread(manager._gpu_reader)
+        return {**data, "window": since,
+                "safety": {g["index"]: manager.safety(g["index"]) for g in gpus},
+                "reserved": manager.outstanding_work(gpus),
+                "totals_since_start": [
             {"model": m, "reason": r, "count": n} for (m, r), n in sorted(manager.congestion.totals.items())]}
 
     @app.get("/admin/logs")

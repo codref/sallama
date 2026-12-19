@@ -193,6 +193,10 @@ class SchedulerSettings:
     load_wait: float = 60.0
     # Days of memory-congestion events kept on disk (congestion.py).
     congestion_log_days: int = 14
+    # Keep free per GPU, beyond the estimate, what recent estimates missed
+    # by (90th percentile), from 256 MB up to safety_max_bytes.
+    safety_adaptive: bool = True
+    safety_max_bytes: int = 2 * 10**9
 
 
 # Scheduler knobs that `sallama scheduler KEY VALUE` and the UI may change.
@@ -200,7 +204,7 @@ SCHEDULER_KEYS = {
     "min_residency": "duration", "cooldown": "duration", "parking": "bool", "park_ram_gb": "gb",
     "page_cache_gb": "gb", "ram_reserve_gb": "gb", "move_to_fit": "bool", "load_wait": "duration",
     "affinity": "bool", "park_min_tokens": "int", "default_priority": "priority",
-    "congestion_log_days": "int",
+    "congestion_log_days": "int", "safety_adaptive": "bool", "safety_max_gb": "gb",
 }
 
 
@@ -344,13 +348,13 @@ def _scheduler_settings(raw: dict | None) -> SchedulerSettings:
     for key in ("min_residency", "cooldown", "load_wait"):
         if raw.get(key) is not None:
             setattr(s, key, parse_keep_alive(raw[key], getattr(s, key)))
-    for key in ("parking", "move_to_fit", "affinity"):
+    for key in ("parking", "move_to_fit", "affinity", "safety_adaptive"):
         if raw.get(key) is not None:
             setattr(s, key, parse_bool(raw[key]))
     for key in ("park_min_tokens", "congestion_log_days"):
         if raw.get(key) is not None:
             setattr(s, key, int(raw[key]))
-    for key in ("park_ram", "page_cache", "ram_reserve"):
+    for key in ("park_ram", "page_cache", "ram_reserve", "safety_max"):
         if raw.get(f"{key}_gb") is not None:
             setattr(s, f"{key}_bytes", int(float(raw[f"{key}_gb"]) * 10**9))
     if raw.get("park_dir"):
