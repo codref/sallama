@@ -159,6 +159,11 @@ def device_env(device: str | None) -> tuple[dict[str, str], str | None]:
     env = {"CUDA_DEVICE_ORDER": "PCI_BUS_ID"}
     if not device:
         return env, None
+    if device.strip().lower() == "cpu":
+        # No GPU at all: with any visible, llama-server would still open a
+        # CUDA context (a few hundred MB) on each, unseen by the scheduler.
+        env["CUDA_VISIBLE_DEVICES"] = ""
+        return env, "none"
     ids = [d.strip().upper().removeprefix("CUDA") for d in device.split(",") if d.strip()]
     if not all(i.isdigit() for i in ids):
         return env, device  # something else (e.g. Vulkan0): pass through

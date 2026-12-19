@@ -122,7 +122,9 @@ def create_admin_app(settings: Settings, store: Store, manager: ModelManager) ->
             "safety_max_gb": sch.safety_max_bytes / 1e9,
             "on_congestion": ",".join(sch.on_congestion), "substitute_after": sch.substitute_after,
             "breaker_threshold": sch.breaker_threshold, "breaker_window": sch.breaker_window,
-            "breaker_cooldown": sch.breaker_cooldown,
+            "breaker_cooldown": sch.breaker_cooldown, "substitute_report": sch.substitute_report,
+            "cpu_kinds": ",".join(sch.cpu_kinds), "cpu_max_gb": sch.cpu_max_bytes / 1e9,
+            "auto_demote": sch.auto_demote, "auto_demote_threshold": sch.auto_demote_threshold,
             "default_priority": settings.default_priority,
         }
 
@@ -282,6 +284,7 @@ def create_admin_app(settings: Settings, store: Store, manager: ModelManager) ->
         start = time.time() - max(1.0, since)
         data = await asyncio.to_thread(manager.congestion.summary, start, model, max(1, min(recent, 1000)))
         gpus = await asyncio.to_thread(manager._gpu_reader)
+        data["recommendations"] = [*manager.demote_suggestions(), *data["recommendations"]]
         return {**data, "window": since,
                 "safety": {g["index"]: manager.safety(g["index"]) for g in gpus},
                 "breakers": [b.as_dict(time.time()) for b in manager.breakers.values()],
@@ -289,6 +292,12 @@ def create_admin_app(settings: Settings, store: Store, manager: ModelManager) ->
                 "reserved": manager.outstanding_work(gpus),
                 "totals_since_start": [
             {"model": m, "reason": r, "count": n} for (m, r), n in sorted(manager.congestion.totals.items())]}
+
+    @app.post("/admin/congestion/apply")
+    async def congestion_apply(request: Request):
+        """Apply a demote recommendation: {"model": name} moves it to the CPU
+        (device cpu and pin written to the config)."""
+        return await manager.demote(model_name(await body(request)), by="admin")
 
     @app.post("/admin/congestion/reset")
     async def congestion_reset(request: Request):

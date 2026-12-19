@@ -39,8 +39,8 @@ from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from . import gguf, speech
-from .config import Settings, parse_keep_alive  # noqa: F401 (re-exported)
+from . import config_edit, gguf, speech
+from .config import Settings, load_settings, parse_keep_alive, parse_ladder  # noqa: F401 (re-exported)
 from .congestion import BREAKER_MAX_COOLDOWN, FAILURES, Breaker, CongestionLog
 from .cooldown import Parking, resident_fraction, warm
 from .engine import LlamaServer, ModelSpec, ModelUnavailable, OutOfMemory
@@ -67,6 +67,11 @@ WORK_MARGIN = 1.25  # speech: on top of the largest measured bytes per second
 
 
 PROBE_WAIT = 10.0  # seconds a half-open probe waits for busy models (at most load_wait)
+# Congestion that counts towards moving a model to the CPU (auto-demote).
+DEMOTE_REASONS = ("no_room", "oom_retry", "oom_failed", "load_wait_timeout", "thrash", "partial_offload",
+                  "cpu_fallback", "substituted")
+DEMOTE_WINDOW = 24 * 3600
+CPU_RAM_FACTOR = 1.5  # RAM a CPU engine needs, as a multiple of its weights (KV, buffers)
 
 
 class NoRoom(OutOfMemory):
@@ -186,11 +191,13 @@ class ModelManager:
         store: Store,
         engine_factory: Callable[[ModelSpec], LlamaServer] | None = None,
         gpu_reader: Callable[[], list[dict]] | None = None,
+        ram_reader: Callable[[], dict] | None = None,
     ):
         self.settings = settings
         self.store = store
         self._engine_factory = engine_factory or self._default_engine
         self._gpu_reader = gpu_reader or gpu_status
+        self._ram_reader = ram_reader or ram_status
         self._loaded: dict[str, Loaded] = {}
         self._locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         self._gates: dict[str, PriorityGate] = {}
@@ -224,10 +231,12 @@ class ModelManager:
         # Ladder steps other than "refuse", by name (phases 4 and 5 add
         # "substitute" and "cpu"): async (model, priority, placement, reason)
         # -> (model name, placement) to serve the request instead, or None.
-        self.fallbacks: dict[str, Callable] = {"substitute": self._substitute}
+        self.fallbacks: dict[str, Callable] = {"substitute": self._substitute, "cpu": self._cpu_step}
         # Whether a step can apply to a model at all (configured for it), so
         # models without one keep the full load_wait.
-        self.step_applies: dict[str, Callable[[Model], bool]] = {"substitute": self._may_substitute}
+        self.step_applies: dict[str, Callable[[Model], bool]] = {
+            "substitute": self._may_substitute, "cpu": self._may_run_on_cpu}
+        self._demote_noted: set[str] = set()  # suggested (logged) or being applied
 
     def _default_engine(self, spec: ModelSpec):
         if spec.kind in speech.FAMILIES:
@@ -345,9 +354,9 @@ class ModelManager:
         measured = self.measured.get(key)
         if measured:
             return dict(measured)
+        if (spec.device or "").lower() == "cpu":
+            return {}  # no GPU memory at all (no CUDA context either)
         if spec.kind in speech.FAMILIES:
-            if (spec.device or "").lower() == "cpu":
-                return {}
             return {d: speech.vram_guess(self.store, model) for d in devices_of(spec.device, len(gpus) or 2)}
         # Measured on another single GPU: the same bytes on this one. (gemma4
         # e2b/e4b keep per-layer embeddings in RAM: the formula says 7.5 GB,
@@ -670,7 +679,10 @@ class ModelManager:
         if info is not None:
             fields.setdefault("priority", info.priority)
             fields.setdefault("client", info.label)
-        return self.congestion.add(model, reason, **fields)
+        event = self.congestion.add(model, reason, **fields)
+        if reason in DEMOTE_REASONS:
+            self._consider_demote(split_key(model)[0])
+        return event
 
     def _other_vram(self, gpus: list[dict]) -> dict[int, int]:
         """Per GPU: memory held by processes sallama did not start."""
@@ -700,6 +712,8 @@ class ModelManager:
     def _check_offload(self, key: str, engine, spec: ModelSpec, model: Model) -> None:
         """Record a load that put layers in RAM to fit (llama-server --fit),
         unless the model is larger than its cards anyway."""
+        if (spec.device or "").lower() == "cpu":
+            return  # on the CPU by choice: no layers on a GPU is the point
         offload = getattr(engine, "offload", None)
         layers = offload() if callable(offload) else None
         if not layers or layers[0] >= layers[1]:
@@ -844,7 +858,7 @@ class ModelManager:
             steps = self.model_settings(model).on_congestion
         except Exception:
             steps = None
-        return list(steps or self.settings.scheduler.on_congestion)
+        return parse_ladder(steps or self.settings.scheduler.on_congestion)  # "refuse" last, whatever was set
 
     def steps_before_refuse(self, model: Model) -> list[str]:
         """The model's ladder steps this server can take, before refusing."""
@@ -1008,6 +1022,121 @@ class ModelManager:
             self.congestion_event(model.name.display, "substituted", partner=candidate, detail=reason)
             return candidate, None
         return None
+
+    # ── CPU step and auto-demote (M6 phase 5) ────────────────────────────
+    def cpu_allowed(self, model: Model) -> bool:
+        """May run on the CPU: its own ``cpu_fallback``, else its kind is in
+        ``cpu_kinds`` and its weights are at most ``cpu_max_gb``. Speech has
+        its own CPU fallback and is not concerned."""
+        try:
+            kind = self.kind(model)
+            if kind in speech.FAMILIES:
+                return False
+            own = self.model_settings(model).cpu_fallback
+        except Exception:
+            return False
+        if own is not None:
+            return own
+        sch = self.settings.scheduler
+        return kind in sch.cpu_kinds and model.size <= sch.cpu_max_bytes
+
+    def _may_run_on_cpu(self, model: Model) -> bool:
+        try:
+            return self.cpu_allowed(model) and (self.spec(model).device or "").lower() != "cpu"
+        except Exception:
+            return False
+
+    async def _cpu_step(self, model: Model, priority: str, placement: str | None,
+                        reason: str) -> tuple[str, str | None] | None:
+        if placement is not None or not self._may_run_on_cpu(model):
+            return None
+        size = sum(self._file_size(p) for p in self.weight_files(model)) or model.size
+        ram = await asyncio.to_thread(self._ram_reader)
+        if ram and ram.get("available", 0) < size * CPU_RAM_FACTOR:
+            log.info("%s: not enough RAM to run it on the CPU (%.1f GB free)", model.name.display,
+                     ram.get("available", 0) / 1e9)
+            return None
+        name = model.name.display
+        log.info("%s cannot be loaded on a GPU now (%s); running it on the CPU", name, reason)
+        self.congestion_event(name, "cpu_fallback", device="cpu", partner=instance_key(name, "cpu"), detail=reason)
+        return name, "cpu"
+
+    def demote_count(self, name: str, now: float | None = None) -> int:
+        """Congestion events of a model (any of its instances) in the last day
+        that count towards moving it to the CPU."""
+        since = (now or time.time()) - DEMOTE_WINDOW
+        return sum(1 for e in self.congestion.recent
+                   if e.at >= since and e.reason in DEMOTE_REASONS and split_key(e.model)[0] == name)
+
+    def demote_suggestions(self) -> list[dict]:
+        """Models with enough congestion to move to the CPU, as
+        recommendations (unless auto_demote is off)."""
+        sch = self.settings.scheduler
+        if sch.auto_demote == "off":
+            return []
+        names = {split_key(e.model)[0] for e in self.congestion.recent if e.reason in DEMOTE_REASONS}
+        out = []
+        for name in sorted(names):
+            try:
+                model = self.store.get(name)
+            except Exception:
+                continue
+            n = self.demote_count(name)
+            if n < sch.auto_demote_threshold or not self._may_run_on_cpu(model):
+                continue
+            out.append({"model": name, "kind": "demote", "count": n,
+                        "action": {"endpoint": "/admin/congestion/apply", "model": name},
+                        "text": f"{name} met GPU memory congestion {n} times in a day. It may run on the CPU: "
+                                f"set device cpu and pin it (apply), so it stops competing for GPU memory."})
+        return out
+
+    def _consider_demote(self, name: str) -> None:
+        sch = self.settings.scheduler
+        if sch.auto_demote == "off" or name in self._demote_noted:
+            return
+        if self.demote_count(name) < sch.auto_demote_threshold:
+            return
+        try:
+            model = self.store.get(name)
+        except Exception:
+            return
+        if not self._may_run_on_cpu(model):
+            return
+        self._demote_noted.add(name)
+        if sch.auto_demote == "apply":
+            try:
+                self._spawn(self.demote(name, by="auto"))
+            except RuntimeError:  # no event loop (not serving)
+                self._demote_noted.discard(name)
+        else:
+            log.info("suggestion: %s keeps meeting GPU memory congestion; it may run on the CPU "
+                     "(POST /admin/congestion/apply, or set device cpu and pin)", name)
+
+    async def demote(self, raw_name: str, by: str = "admin") -> dict:
+        """Move a model to the CPU for good: ``device: cpu`` and ``pin: true``
+        written to the config, settings reloaded; its GPU instance unloaded
+        once idle and the CPU one loaded (as a pin)."""
+        model = self.store.get(raw_name)
+        name = model.name.display
+        path = self.settings.config_path
+        try:
+            await asyncio.to_thread(config_edit.set_model_option, path, name, "device", "cpu")
+            await asyncio.to_thread(config_edit.set_model_option, path, name, "pin", True)
+            self.settings.apply(await asyncio.to_thread(load_settings, path))
+        except Exception:
+            self._demote_noted.discard(name)
+            raise
+        self.congestion.add(name, "demoted_cpu", device="cpu", detail=f"by {by}: device cpu, pin on")
+        log.info("%s moved to the CPU (%s)", name, by)
+        unloaded = []
+        for key in self.instances(name):  # GPU copies, and a CPU one from the ladder (the pin replaces it)
+            item = self._loaded.get(key)
+            if item is not None and (key != name or (item.spec.device or "").lower() != "cpu"):
+                if await self.unload(key, "moved to cpu"):
+                    unloaded.append(key)
+        self.reset_breaker(name)
+        self._spawn(self._load_pin(name))
+        return {"model": name, "device": "cpu", "pin": True, "unloaded": unloaded}
 
     async def _step_down(self, model: Model, priority: str, placement: str | None,
                          exc: NoRoom) -> tuple[str, str | None] | None:

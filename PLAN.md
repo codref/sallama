@@ -1209,6 +1209,46 @@ Exit:
   embeddings only listed and same size; HTTP headers and `model` field both
   ways, embeddings headers; knobs. 199 tests pass.
 
+**M6 progress (2026-12-19): phase 5 built, not deployed.**
+- CPU engines: `device_env("cpu")` sets `CUDA_VISIBLE_DEVICES=""` and passes
+  `--device none`, so a llama-server on the CPU opens no CUDA context (it
+  used to pass `--device cpu` with every GPU visible). `devices_of("cpu")`
+  is now `[]` and `estimate` returns `{}` for any CPU spec, so a CPU model
+  never counts as GPU memory in eviction or waiting; `partial_offload` is
+  not reported for it. `device: cpu` is now accepted by `/admin/set`.
+- Ladder step `cpu`: when the model may run on the CPU (`cpu_allowed`: its
+  own `cpu_fallback`, else its kind in `cpu_kinds`, default `embedding`, and
+  weights at most `cpu_max_gb`, default 2) and there is RAM for it (1.5×
+  its weights available), the request runs on a `name@cpu` instance, as
+  speech does; event `cpu_fallback`, headers `X-Sallama-Served-By:
+  name@cpu`. Order against `substitute` follows `on_congestion`. Speech is
+  left to its own CPU fallback. Deviation from the plan's names: the
+  allowance knobs are `cpu_kinds` / `cpu_max_gb` (one rule for the CPU step
+  and for auto-demote), not `auto_demote_kinds` / `auto_demote_max_bytes`.
+- Auto-demote: congestion of a model in the last day (`no_room`,
+  `oom_retry`, `oom_failed`, `load_wait_timeout`, `thrash`,
+  `partial_offload`, `cpu_fallback`, `substituted`; any instance) reaching
+  `auto_demote_threshold` (5), for a model allowed on the CPU and not
+  already there: `suggest` (default) adds a `demote` recommendation to
+  `/admin/congestion` (with the endpoint to apply it) and logs once;
+  `apply` does it; `off` neither. Applying (`POST /admin/congestion/apply`
+  or automatically) writes `device: cpu` and `pin: true` to the config,
+  reloads settings, unloads its GPU instance and any ladder CPU instance
+  once idle, closes its breaker and loads it as a pin; event `demoted_cpu`.
+- Knobs: `cpu_kinds`, `cpu_max_gb`, `auto_demote`, `auto_demote_threshold`;
+  per model `cpu_fallback`. `on_congestion` set in memory without "refuse"
+  is normalised (refuse appended).
+- `deploy/check.sh`: congestion metrics exported, and every model loaded
+  with device cpu holds no GPU memory (from `/metrics`).
+- Tests: CUDA hidden and `--device none` for CPU; no GPU estimate for a CPU
+  spec; the step serves on `name@cpu` with no GPU memory taken and no GPU
+  load attempt; refused for a chat model by default, over the size cap, or
+  short of RAM; ladder order both ways; over HTTP; demote suggested after
+  enough events, not for a model not allowed, not for evictions, not when
+  off, and changes nothing; applied by admin (config written, GPU instance
+  unloaded, reloaded on the CPU as a pin, zero GPU memory) and
+  automatically; knobs. 209 tests pass.
+
 **Later, only if the numbers ask for it**: vLLM engine for safetensors models
 with high concurrency; MoE expert offload with ik_llama.cpp for
 `qwen4:35b-a3b`.

@@ -642,7 +642,7 @@ def test_ladder_knobs(box):
     assert manager.ladder(manager.store.get("a:7b")) == ["cpu", "refuse"]
     manager.breaker("a:7b").state = "open"
     data = admin.get("/admin/congestion").json()
-    assert data["breakers"][0]["model"] == "a:7b" and data["ladder_steps"] == ["refuse", "substitute"]
+    assert data["breakers"][0]["model"] == "a:7b" and data["ladder_steps"] == ["refuse", "cpu", "substitute"]
     assert admin.post("/admin/congestion/reset", json={}).json()["closed"] == ["a:7b"]
 
 
@@ -759,11 +759,12 @@ def test_embeddings_need_a_listed_model_of_the_same_size(subbox):
     settings, manager, host = subbox
     _want(settings, None)
     loaded = ("emb:b", "emb:c")
-    settings.models["emb:a"] = ModelSettings(device="CUDA0", substitutes=["auto"])
+    no_cpu = dict(device="CUDA0", cpu_fallback=False)  # substitution alone, not the CPU step
+    settings.models["emb:a"] = ModelSettings(substitutes=["auto"], **no_cpu)
     assert _serve(manager, "emb:a", loaded) == ("503", "oom_failed")  # never auto for embeddings
-    settings.models["emb:a"] = ModelSettings(device="CUDA0", substitutes=["emb:c"])
+    settings.models["emb:a"] = ModelSettings(substitutes=["emb:c"], **no_cpu)
     assert _serve(manager, "emb:a", loaded) == ("503", "oom_failed")  # 768 vs 1024: another space
-    settings.models["emb:a"] = ModelSettings(device="CUDA0", substitutes=["emb:c", "emb:b"])
+    settings.models["emb:a"] = ModelSettings(substitutes=["emb:c", "emb:b"], **no_cpu)
     assert _serve(manager, "emb:a", loaded) == ("emb:b", "emb:a")
 
 
@@ -813,3 +814,186 @@ def test_substitute_knobs(subbox):
     r = admin.post("/admin/scheduler/set", json={"key": "substitute_report", "value": "model"})
     assert r.status_code == 200 and settings.scheduler.substitute_report == "model"
     assert admin.post("/admin/scheduler/set", json={"key": "substitute_report", "value": "x"}).status_code == 400
+
+
+# ── phase 5: the CPU step and auto-demote ────────────────────────────────────
+
+def test_cpu_engine_opens_no_cuda_context(tmp_path):
+    from sallama.engine import ModelSpec, build_argv, device_env
+
+    env, device = device_env("cpu")
+    assert env["CUDA_VISIBLE_DEVICES"] == "" and device == "none"
+    argv = build_argv(ModelSpec(name="m:1", kind="completion", weights=tmp_path / "w", ctx_size=4096,
+                                device="cpu"), "llama-server", 1234)
+    assert argv[argv.index("--device") + 1] == "none"
+    assert devices_of("cpu") == [] and devices_of("CUDA1") == [1]
+
+
+def test_cpu_instance_holds_no_gpu_memory_by_estimate(box):
+    settings, manager, host = box
+    manager.estimate = ModelManager.estimate.__get__(manager)  # the real one
+    model = manager.store.get("small:1b")
+    from dataclasses import replace
+    assert manager.estimate(model, replace(manager.spec(model), device="cpu"), host.read()) == {}
+
+
+def _config(settings, extra=""):
+    """A config file matching the box (demote writes and reloads it)."""
+    from sallama.config import load_settings
+
+    settings.config_path = settings.home / "config.yaml"
+    settings.config_path.write_text(
+        "scheduler:\n  min_residency: 0\n  parking: false\n  affinity: false\n  move_to_fit: false\n"
+        "  load_wait: 0.6\n  auto_demote_threshold: 3\n" + extra +
+        "models:\n  small:1b:\n    cpu_fallback: true\n")
+    settings.apply(load_settings(settings.config_path))
+
+
+def _small_on_cpu(box_, ram=100 * GB):
+    settings, manager, host = box_
+    _pin_big(settings)
+    settings.models["small:1b"] = ModelSettings(cpu_fallback=True)
+    manager._ram_reader = lambda: {"total": 128 * GB, "available": ram}
+
+
+def test_cpu_step_serves_when_no_gpu_has_room(box):
+    settings, manager, host = box
+    _small_on_cpu(box)
+
+    async def go():
+        await manager.load("big:30b")
+        used = host.used(0), host.used(1)
+        async with manager.use("small:1b") as lease:
+            return lease.loaded.key, lease.routed_from, lease.loaded.spec.device, used, (host.used(0), host.used(1))
+
+    key, routed, device, before, during = run(manager, go)
+    assert (key, routed, device) == ("small:1b@cpu", "small:1b", "cpu")
+    assert before == during  # no GPU memory taken
+    e = only(manager, "cpu_fallback")
+    assert e.partner == "small:1b@cpu" and e.detail == "no_room"
+    assert attempts(host, "small:1b") == 0 and attempts(host, "small:1b@cpu") == 1
+
+
+def test_cpu_step_needs_permission_ram_and_size(box):
+    settings, manager, host = box
+    _pin_big(settings)
+    manager._ram_reader = lambda: {"available": 100 * GB}
+    assert run(manager, _fail_small(manager, 1)) == ["oom_failed"]  # a chat model: not by default
+    assert "cpu_fallback" not in reasons(manager)
+    settings.scheduler.cpu_kinds = ["embedding", "completion"]
+    settings.scheduler.cpu_max_bytes = 1  # larger than allowed
+    assert run(manager, _fail_small(manager, 1)) == ["oom_failed"]
+    settings.scheduler.cpu_max_bytes = 2 * GB
+    manager._ram_reader = lambda: {"available": 10}  # not enough RAM
+    assert run(manager, _fail_small(manager, 1)) == ["oom_failed"]
+    manager._ram_reader = lambda: {"available": 100 * GB}
+    manager.reset_breaker()  # three failures above opened it
+    assert run(manager, _fail_small(manager, 1)) == ["ok"]
+
+
+def test_ladder_order_between_substitute_and_cpu(box):
+    settings, manager, host = box
+    _small_on_cpu(box)
+    settings.models["small:1b"] = ModelSettings(cpu_fallback=True, substitutes=["big:30b"])
+
+    def served():
+        async def go():
+            await manager.load("big:30b")
+            async with manager.use("small:1b") as lease:
+                return lease.loaded.key
+        return run(manager, go)
+
+    assert served() == "big:30b"  # substitute comes first by default
+    settings.models["small:1b"].on_congestion = ["cpu", "substitute"]
+    assert served() == "small:1b@cpu"
+
+
+def test_cpu_step_over_http(box):
+    settings, manager, host = box
+    _small_on_cpu(box)
+    with TestClient(create_app(settings, manager.store, manager)) as api:
+        api.portal.call(manager.load, "big:30b")
+        r = api.post("/v1/chat/completions", json={"model": "small:1b", "messages": [{"role": "user", "content": "x"}]})
+    assert r.status_code == 200 and r.headers["X-Sallama-Served-By"] == "small:1b@cpu"
+
+
+def test_demote_is_suggested_after_enough_congestion(box):
+    settings, manager, host = box
+    _small_on_cpu(box)
+    settings.scheduler.auto_demote_threshold = 3
+    for _ in range(3):
+        manager.congestion_event("small:1b", "oom_retry")
+        manager.congestion_event("a:7b", "oom_retry")  # a chat model, not allowed on the CPU
+    manager.congestion_event("small:1b", "evicted_for")  # does not count
+    [s] = manager.demote_suggestions()
+    assert s["model"] == "small:1b" and s["count"] == 3 and s["action"]["endpoint"] == "/admin/congestion/apply"
+    assert manager._loaded == {} and settings.models["small:1b"].device is None  # suggest changes nothing
+    admin = TestClient(create_admin_app(settings, manager.store, manager))
+    assert admin.get("/admin/congestion").json()["recommendations"][0]["kind"] == "demote"
+    settings.scheduler.auto_demote = "off"
+    assert manager.demote_suggestions() == []
+
+
+def test_applying_a_demote_moves_the_model_to_the_cpu(box):
+    settings, manager, host = box
+    _config(settings)
+    admin_app = create_admin_app(settings, manager.store, manager)
+    with TestClient(create_app(settings, manager.store, manager)) as api, TestClient(admin_app) as admin:
+        api.portal.call(manager.load, "small:1b")  # on GPU0 for now
+        assert manager._loaded["small:1b"].spec.device == "CUDA0"
+        r = admin.post("/admin/congestion/apply", json={"model": "small:1b"})
+        assert r.status_code == 200, r.text
+        assert r.json() == {"model": "small:1b", "device": "cpu", "pin": True, "unloaded": ["small:1b"]}
+
+        async def until_loaded():
+            for _ in range(100):
+                item = manager._loaded.get("small:1b")
+                if item is not None and item.spec.device == "cpu":
+                    return item
+                await asyncio.sleep(0.02)
+
+        item = admin.portal.call(until_loaded)
+        assert item is not None and manager.is_pinned(item)
+        assert host.used(0) == host.used(1) == 0  # on the CPU: no GPU memory at all
+    text = settings.config_path.read_text()
+    assert "device: cpu" in text and "pin: true" in text
+    assert only(manager, "demoted_cpu").detail == "by admin: device cpu, pin on"
+
+
+def test_auto_demote_apply(box):
+    settings, manager, host = box
+    _config(settings, "  auto_demote: apply\n")
+    manager._ram_reader = lambda: {"available": 100 * GB}
+
+    async def go():
+        for _ in range(3):
+            manager.congestion_event("small:1b", "oom_retry")
+        for _ in range(100):
+            item = manager._loaded.get("small:1b")
+            if item is not None and item.spec.device == "cpu":
+                return True
+            await asyncio.sleep(0.02)
+
+    assert run(manager, go)
+    assert settings.models["small:1b"].device == "cpu" and settings.models["small:1b"].pin
+    assert only(manager, "demoted_cpu").detail.startswith("by auto")
+
+
+def test_phase5_knobs(box):
+    settings, manager, host = box
+    _config(settings)
+    admin = TestClient(create_admin_app(settings, manager.store, manager))
+    for key, value, want in (("cpu_kinds", "embedding,completion", "embedding,completion"),
+                             ("cpu_max_gb", "4", 4.0), ("auto_demote", "apply", "apply"),
+                             ("auto_demote_threshold", "7", 7)):
+        r = admin.post("/admin/scheduler/set", json={"key": key, "value": value})
+        assert r.status_code == 200 and r.json()["knobs"][key] == want, (key, r.text)
+    assert settings.scheduler.cpu_kinds == ["embedding", "completion"]
+    for key, value in (("cpu_kinds", "speech"), ("auto_demote", "maybe")):
+        assert admin.post("/admin/scheduler/set", json={"key": key, "value": value}).status_code == 400
+    r = admin.post("/admin/set", json={"model": "a:7b", "key": "device", "value": "cpu"})
+    assert r.status_code == 200 and settings.models["a:7b"].device == "cpu"
+    r = admin.post("/admin/set", json={"model": "a:7b", "key": "cpu_fallback", "value": "off"})
+    assert r.status_code == 200 and settings.models["a:7b"].cpu_fallback is False
+    admin.post("/admin/scheduler/set", json={"key": "auto_demote", "value": "off"})
+    assert settings.scheduler.auto_demote == "off"

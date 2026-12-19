@@ -209,9 +209,12 @@ _KV_BYTES = {"f32": 4.0, "f16": 2.0, "bf16": 2.0, "q8_0": 34 / 32, "q5_1": 24 / 
 
 
 def devices_of(device: str | None, n_gpus: int = 2) -> list[int]:
-    """GPU indices from a device list like "CUDA0,CUDA1"; None means all."""
+    """GPU indices from a device list like "CUDA0,CUDA1"; None means all,
+    "cpu" none."""
     if not device:
         return list(range(n_gpus))
+    if device.strip().lower() == "cpu":
+        return []
     out = []
     for part in device.split(","):
         part = part.strip().upper().removeprefix("CUDA")

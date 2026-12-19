@@ -160,6 +160,10 @@ class ModelSettings:
     # or ["auto"] (a loaded model of the same kind and architecture, not
     # larger); [] or None: none (substitution is opt-in).
     substitutes: list[str] | None = None
+    # May run on the CPU when it cannot be loaded on a GPU, and be suggested
+    # for (or moved to) the CPU by auto-demote (M6). None: by cpu_kinds and
+    # cpu_max_gb.
+    cpu_fallback: bool | None = None
 
 
 def _default_park_dir() -> Path:
@@ -219,6 +223,15 @@ class SchedulerSettings:
     # one only in X-Sallama-Served-By, for strict clients) or the one that
     # answered ("model").
     substitute_report: str = "header"
+    # Models that may run on the CPU unless they say otherwise (cpu_fallback):
+    # these kinds, up to this size. A large chat model on the CPU is no remedy.
+    cpu_kinds: list[str] = field(default_factory=lambda: ["embedding"])
+    cpu_max_bytes: int = 2 * 10**9
+    # After auto_demote_threshold congestion events in a day, a model allowed
+    # on the CPU is: off: nothing; suggest: a recommendation (UI, admin);
+    # apply: moved there (device: cpu, pin: true written to the config).
+    auto_demote: str = "suggest"
+    auto_demote_threshold: int = 5
 
 
 # Scheduler knobs that `sallama scheduler KEY VALUE` and the UI may change.
@@ -229,7 +242,24 @@ SCHEDULER_KEYS = {
     "congestion_log_days": "int", "safety_adaptive": "bool", "safety_max_gb": "gb",
     "on_congestion": "ladder", "substitute_after": "duration", "breaker_threshold": "int",
     "breaker_window": "duration", "breaker_cooldown": "duration", "substitute_report": "report",
+    "cpu_kinds": "kinds", "cpu_max_gb": "gb", "auto_demote": "demote", "auto_demote_threshold": "int",
 }
+
+DEMOTE_MODES = ("off", "suggest", "apply")
+CPU_KINDS = ("embedding", "completion")
+
+
+def parse_kinds(value) -> list[str]:
+    if value is None or value is False:
+        return []
+    items = value if isinstance(value, (list, tuple)) else str(value).replace(";", ",").split(",")
+    kinds = [str(i).strip().lower() for i in items if str(i).strip()]
+    if kinds in (["none"], ["off"]):
+        return []
+    for k in kinds:
+        if k not in CPU_KINDS:
+            raise ValueError(f"cpu_kinds: unknown kind {k!r}; use: {', '.join(CPU_KINDS)}")
+    return list(dict.fromkeys(kinds))
 
 SUBSTITUTE_REPORTS = ("header", "model")
 
@@ -360,6 +390,7 @@ class Settings:
             priority=own.priority or base.priority,
             on_congestion=own.on_congestion or base.on_congestion,
             substitutes=own.substitutes if own.substitutes is not None else base.substitutes,
+            cpu_fallback=own.cpu_fallback if own.cpu_fallback is not None else base.cpu_fallback,
         )
 
     def apply(self, other: "Settings") -> list[str]:
@@ -391,6 +422,7 @@ def _model_settings(raw: dict | None) -> ModelSettings:
         priority=check_priority(raw["priority"]) if raw.get("priority") else None,
         on_congestion=parse_ladder(raw["on_congestion"]) if raw.get("on_congestion") else None,
         substitutes=parse_substitutes(raw["substitutes"]) if raw.get("substitutes") is not None else None,
+        cpu_fallback=parse_bool(raw["cpu_fallback"]) if raw.get("cpu_fallback") is not None else None,
     )
 
 
@@ -416,14 +448,21 @@ def _scheduler_settings(raw: dict | None) -> SchedulerSettings:
             setattr(s, key, parse_bool(raw[key]))
     if raw.get("on_congestion") is not None:
         s.on_congestion = parse_ladder(raw["on_congestion"])
+    if raw.get("cpu_kinds") is not None:
+        s.cpu_kinds = parse_kinds(raw["cpu_kinds"])
+    if raw.get("auto_demote") is not None:
+        mode = "off" if raw["auto_demote"] is False else str(raw["auto_demote"]).lower()
+        if mode not in DEMOTE_MODES:
+            raise ValueError(f"auto_demote must be one of: {', '.join(DEMOTE_MODES)}")
+        s.auto_demote = mode
     if raw.get("substitute_report"):
         if str(raw["substitute_report"]).lower() not in SUBSTITUTE_REPORTS:
             raise ValueError(f"substitute_report must be one of: {', '.join(SUBSTITUTE_REPORTS)}")
         s.substitute_report = str(raw["substitute_report"]).lower()
-    for key in ("park_min_tokens", "congestion_log_days", "breaker_threshold"):
+    for key in ("park_min_tokens", "congestion_log_days", "breaker_threshold", "auto_demote_threshold"):
         if raw.get(key) is not None:
             setattr(s, key, int(raw[key]))
-    for key in ("park_ram", "page_cache", "ram_reserve", "safety_max"):
+    for key in ("park_ram", "page_cache", "ram_reserve", "safety_max", "cpu_max"):
         if raw.get(f"{key}_gb") is not None:
             setattr(s, f"{key}_bytes", int(float(raw[f"{key}_gb"]) * 10**9))
     if raw.get("park_dir"):

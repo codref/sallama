@@ -15,7 +15,10 @@ from pathlib import Path
 from ruamel.yaml import YAML
 from ruamel.yaml.scalarstring import DoubleQuotedScalarString
 
-from .config import SCHEDULER_KEYS, SUBSTITUTE_REPORTS, parse_bool, parse_keep_alive, parse_ladder, parse_substitutes
+from .config import (
+    DEMOTE_MODES, SCHEDULER_KEYS, SUBSTITUTE_REPORTS, parse_bool, parse_keep_alive, parse_kinds, parse_ladder,
+    parse_substitutes,
+)
 from .scheduler import Rule, check_priority
 
 # What can be set per model, and when it takes effect.
@@ -30,6 +33,7 @@ SETTABLE = {
     "priority": "now",
     "on_congestion": "now",
     "substitutes": "now",
+    "cpu_fallback": "now",
 }
 
 _DEVICE = re.compile(r"^(CUDA\d+)(,CUDA\d+)*$")
@@ -45,13 +49,15 @@ def validate(key: str, value):
     if value is None or value == "" or value == "default":
         return None
     if key == "device":
+        if str(value).strip().lower() == "cpu":
+            return "cpu"
         text = str(value).replace(" ", "").upper()
         if text in ("AUTO", "BOTH"):
             return "CUDA0,CUDA1"
         if text.isdigit():
             text = f"CUDA{text}"
         if not _DEVICE.match(text):
-            raise ValueError("device must look like CUDA0, CUDA1 or CUDA0,CUDA1")
+            raise ValueError("device must look like CUDA0, CUDA1, CUDA0,CUDA1 or cpu")
         return text
     if key in ("ctx_size", "parallel"):
         try:
@@ -64,7 +70,7 @@ def validate(key: str, value):
     if key == "keep_alive":
         seconds = parse_keep_alive(value, 0)  # raises on garbage
         return value if isinstance(value, str) else int(seconds) if seconds == int(seconds) else seconds
-    if key in ("draft", "pin"):
+    if key in ("draft", "pin", "cpu_fallback"):
         try:
             return parse_bool(value)
         except ValueError:
@@ -116,6 +122,13 @@ def validate_scheduler(key: str, value):
         return check_priority(value)
     if kind == "ladder":
         return ",".join(parse_ladder(value))
+    if kind == "kinds":
+        return ",".join(parse_kinds(value)) or "none"
+    if kind == "demote":
+        text = "off" if value is False else str(value).strip().lower()
+        if text not in DEMOTE_MODES:
+            raise ValueError(f"{key} must be one of: {', '.join(DEMOTE_MODES)}")
+        return text
     if kind == "report":
         text = str(value).strip().lower()
         if text not in SUBSTITUTE_REPORTS:
