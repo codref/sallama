@@ -224,7 +224,10 @@ class ModelManager:
         # Ladder steps other than "refuse", by name (phases 4 and 5 add
         # "substitute" and "cpu"): async (model, priority, placement, reason)
         # -> (model name, placement) to serve the request instead, or None.
-        self.fallbacks: dict[str, Callable] = {}
+        self.fallbacks: dict[str, Callable] = {"substitute": self._substitute}
+        # Whether a step can apply to a model at all (configured for it), so
+        # models without one keep the full load_wait.
+        self.step_applies: dict[str, Callable[[Model], bool]] = {"substitute": self._may_substitute}
 
     def _default_engine(self, spec: ModelSpec):
         if spec.kind in speech.FAMILIES:
@@ -846,7 +849,8 @@ class ModelManager:
     def steps_before_refuse(self, model: Model) -> list[str]:
         """The model's ladder steps this server can take, before refusing."""
         steps = self.ladder(model)
-        return [s for s in steps[:steps.index("refuse")] if s in self.fallbacks]
+        return [s for s in steps[:steps.index("refuse")]
+                if s in self.fallbacks and self.step_applies.get(s, lambda m: True)(model)]
 
     def breaker(self, key: str) -> Breaker:
         if key not in self.breakers:
@@ -924,6 +928,86 @@ class ModelManager:
             self.breakers.pop(k, None)
             self.congestion.add(k, "breaker", detail="closed by hand")
         return keys
+
+    # ── substitution (M6 phase 4) ────────────────────────────────────────
+    def _supports_tools(self, model: Model) -> bool:
+        try:
+            return "tools" in str(self.metadata(model).get("tokenizer.chat_template") or "")
+        except Exception:
+            return False
+
+    def _embedding_dim(self, model: Model) -> int:
+        try:
+            return int(gguf.arch_value(self.metadata(model), "embedding_length") or 0)
+        except Exception:
+            return 0
+
+    def _may_substitute(self, model: Model) -> bool:
+        try:
+            return bool(self.model_settings(model).substitutes) and self.kind(model) not in speech.FAMILIES
+        except Exception:
+            return False
+
+    def substitute_candidates(self, model: Model, needs: dict | None = None) -> list[str]:
+        """Loaded models that may serve a request for ``model``, best first:
+        its ``substitutes`` list in order, or with ``auto`` the loaded models
+        of the same kind and architecture no larger than it, largest first.
+        Each must take the request: context window for the prompt, vision
+        for images, tools for tools. Embeddings: only listed ones with the
+        same output size (vectors from another model are another space)."""
+        needs = needs or {}
+        subs = self.model_settings(model).substitutes or []
+        if not subs:
+            return []
+        name, kind = model.name.display, self.kind(model)
+        if kind in speech.FAMILIES:
+            return []
+        loaded = {k: l for k, l in self._loaded.items()
+                  if k != name and l.engine.alive and not l.extra_instance and l.spec.kind == kind}
+        if subs == ["auto"]:
+            if kind == "embedding":
+                return []
+            arch = gguf.architecture(self.metadata(model))
+            names = sorted((k for k, l in loaded.items()
+                            if gguf.architecture(self.metadata(l.model)) == arch and l.model.size <= model.size),
+                           key=lambda k: -loaded[k].model.size)
+        else:
+            names = []
+            for raw in subs:
+                try:
+                    display = self.store.get(raw).name.display
+                except Exception:
+                    continue
+                if display in loaded and display not in names:
+                    names.append(display)
+        out = []
+        for k in names:
+            item = loaded[k]
+            if kind == "embedding":
+                if self._embedding_dim(item.model) != self._embedding_dim(model) or not self._embedding_dim(model):
+                    continue
+            else:
+                if item.spec.ctx_per_slot < int(needs.get("prompt_tokens") or 0):
+                    continue
+                if needs.get("vision") and item.spec.projector is None:
+                    continue
+                if needs.get("tools") and not self._supports_tools(item.model):
+                    continue
+            out.append(k)
+        return out
+
+    async def _substitute(self, model: Model, priority: str, placement: str | None,
+                          reason: str) -> tuple[str, str | None] | None:
+        if placement is not None:
+            return None  # speech instances have their own placement ladder
+        info = current_request.get()
+        if info is not None and info.no_substitute:
+            return None
+        for candidate in self.substitute_candidates(model, info.needs if info else None):
+            log.info("%s cannot be loaded now (%s); %s serves the request", model.name.display, reason, candidate)
+            self.congestion_event(model.name.display, "substituted", partner=candidate, detail=reason)
+            return candidate, None
+        return None
 
     async def _step_down(self, model: Model, priority: str, placement: str | None,
                          exc: NoRoom) -> tuple[str, str | None] | None:

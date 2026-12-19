@@ -156,6 +156,10 @@ class ModelSettings:
     pin: bool | None = None  # always loaded, never evicted or unloaded when idle
     priority: str | None = None  # class of its requests unless a client rule or header says otherwise
     on_congestion: list[str] | None = None  # its own ladder (M6); None: the scheduler's
+    # Models that may serve its requests when it cannot be loaded (M6): names,
+    # or ["auto"] (a loaded model of the same kind and architecture, not
+    # larger); [] or None: none (substitution is opt-in).
+    substitutes: list[str] | None = None
 
 
 def _default_park_dir() -> Path:
@@ -211,6 +215,10 @@ class SchedulerSettings:
     breaker_threshold: int = 3
     breaker_window: float = 10 * 60
     breaker_cooldown: float = 60.0
+    # A substituted response names the model asked for ("header": the real
+    # one only in X-Sallama-Served-By, for strict clients) or the one that
+    # answered ("model").
+    substitute_report: str = "header"
 
 
 # Scheduler knobs that `sallama scheduler KEY VALUE` and the UI may change.
@@ -220,8 +228,25 @@ SCHEDULER_KEYS = {
     "affinity": "bool", "park_min_tokens": "int", "default_priority": "priority",
     "congestion_log_days": "int", "safety_adaptive": "bool", "safety_max_gb": "gb",
     "on_congestion": "ladder", "substitute_after": "duration", "breaker_threshold": "int",
-    "breaker_window": "duration", "breaker_cooldown": "duration",
+    "breaker_window": "duration", "breaker_cooldown": "duration", "substitute_report": "report",
 }
+
+SUBSTITUTE_REPORTS = ("header", "model")
+
+
+def parse_substitutes(value) -> list[str]:
+    """"auto", a list or "a:1,b:2"; "off"/"none"/"" is no substitutes."""
+    if value is None or value is False:  # YAML reads a bare off/no as false
+        return []
+    items = value if isinstance(value, (list, tuple)) else str(value).replace(";", ",").split(",")
+    names = [str(i).strip() for i in items if str(i).strip()]
+    if not names or [n.lower() for n in names] in (["off"], ["none"], ["no"]):
+        return []
+    if any(n.lower() == "auto" for n in names):
+        if len(names) > 1:
+            raise ValueError('substitutes: "auto" or a list of models, not both')
+        return ["auto"]
+    return list(dict.fromkeys(names))
 
 LADDER_STEPS = ("substitute", "cpu", "refuse")
 
@@ -334,6 +359,7 @@ class Settings:
             pin=bool(own.pin if own.pin is not None else base.pin),
             priority=own.priority or base.priority,
             on_congestion=own.on_congestion or base.on_congestion,
+            substitutes=own.substitutes if own.substitutes is not None else base.substitutes,
         )
 
     def apply(self, other: "Settings") -> list[str]:
@@ -364,6 +390,7 @@ def _model_settings(raw: dict | None) -> ModelSettings:
         pin=bool(raw["pin"]) if raw.get("pin") is not None else None,
         priority=check_priority(raw["priority"]) if raw.get("priority") else None,
         on_congestion=parse_ladder(raw["on_congestion"]) if raw.get("on_congestion") else None,
+        substitutes=parse_substitutes(raw["substitutes"]) if raw.get("substitutes") is not None else None,
     )
 
 
@@ -389,6 +416,10 @@ def _scheduler_settings(raw: dict | None) -> SchedulerSettings:
             setattr(s, key, parse_bool(raw[key]))
     if raw.get("on_congestion") is not None:
         s.on_congestion = parse_ladder(raw["on_congestion"])
+    if raw.get("substitute_report"):
+        if str(raw["substitute_report"]).lower() not in SUBSTITUTE_REPORTS:
+            raise ValueError(f"substitute_report must be one of: {', '.join(SUBSTITUTE_REPORTS)}")
+        s.substitute_report = str(raw["substitute_report"]).lower()
     for key in ("park_min_tokens", "congestion_log_days", "breaker_threshold"):
         if raw.get(key) is not None:
             setattr(s, key, int(raw[key]))

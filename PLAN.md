@@ -1177,6 +1177,38 @@ Exit:
   own `refuse` ladder skips steps; 503 bodies and `Retry-After` on both
   APIs; knobs. 191 tests pass.
 
+**M6 progress (2026-12-19): phase 4 built, not deployed.**
+- Per-model `substitutes` (opt-in; config, `/admin/set`, `off` clears):
+  a list of models in order, or `auto` (loaded models of the same kind and
+  architecture, no larger by file size, largest first). Only models already
+  loaded are candidates: substitution never loads anything. The step counts
+  as available only for models with `substitutes` set, so every other model
+  keeps the full `load_wait` and no early step-down.
+- Checks per request (`RequestInfo.needs`, set by the API from the body
+  before `use()`): the candidate's slot window must hold the prompt
+  (estimated at 3 characters a token, plus the reply limit), a projector
+  when the request has images, "tools" in its chat template when it has
+  tools. Embeddings: never with `auto`; a listed one only with the same
+  output size (`embedding_length`). Speech: never (its own placement
+  ladder). `X-Sallama-No-Substitute: 1` opts a request out.
+- Responses: `X-Sallama-Routed-From` (asked for) and `X-Sallama-Served-By`
+  (answered) on chat, generate, OpenAI chat/completions, embeddings and the
+  `/v1/*` passthrough. The body's `model` stays the requested name unless
+  `substitute_report: model`. Limitation: a streamed OpenAI passthrough
+  forwards the engine's bytes unchanged, so its `model` field is whatever
+  the serving engine writes; the headers are still right.
+- The substituted request runs in the serving model without a session, so
+  it claims no slot of the conversation there and leaves its cache alone;
+  the event `substituted` names the partner and the reason (`no_room`,
+  `load_wait`, `oom_failed`).
+- Tests (`subbox`: a pinned model keeps the requested one out, candidates on
+  the other GPU): auto picks the largest same-architecture model not larger
+  than the request, without a load attempt; listed order; window, tools and
+  vision checks; opt-in (no early step-down without `substitutes`), client
+  opt-out, a model's own `refuse` ladder; unloaded listed models skipped;
+  embeddings only listed and same size; HTTP headers and `model` field both
+  ways, embeddings headers; knobs. 199 tests pass.
+
 **Later, only if the numbers ask for it**: vLLM engine for safetensors models
 with high concurrency; MoE expert offload with ik_llama.cpp for
 `qwen4:35b-a3b`.

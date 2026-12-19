@@ -60,10 +60,14 @@ def manifest_bytes(store: Store, layers: list[tuple[str, bytes]], config: dict) 
 def add_model(
     store: Store, name: str, *, embedding: bool = True, ctx: int = 32768,
     chat_template: str | None = None, system: str | None = None,
+    arch: str = "qwen3", dim: int = 1024, pad: int = 0,
 ) -> None:
-    meta = {"general.architecture": "qwen3", "qwen3.context_length": ctx, "qwen3.embedding_length": 1024}
+    """``pad``: bytes of filler metadata, to make one model's file larger than another's."""
+    meta = {"general.architecture": arch, f"{arch}.context_length": ctx, f"{arch}.embedding_length": dim}
+    if pad:
+        meta["general.pad"] = "x" * pad
     if embedding:
-        meta["qwen3.pooling_type"] = 3
+        meta[f"{arch}.pooling_type"] = 3
     if chat_template:
         meta["tokenizer.chat_template"] = chat_template
     layers = [

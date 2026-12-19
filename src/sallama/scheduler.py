@@ -102,6 +102,10 @@ class RequestInfo:
     session: str = ""  # conversation key (sessions.py), chat requests only
     slot: int | None = None  # engine slot it ran in
     restored: int = 0  # tokens of its parked cache restored before it ran
+    # What the request needs of a model serving it in place of the one named
+    # (M6 substitution): prompt_tokens (estimate), vision, tools.
+    needs: dict = field(default_factory=dict)
+    no_substitute: bool = False  # X-Sallama-No-Substitute
 
     @property
     def label(self) -> str:

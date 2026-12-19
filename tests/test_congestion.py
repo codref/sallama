@@ -526,6 +526,7 @@ def _register(manager, result, calls):
         return result
 
     manager.fallbacks["substitute"] = step
+    manager.step_applies["substitute"] = lambda model: True
 
 
 def test_steps_down_at_once_when_a_pinned_model_is_in_the_way(box):
@@ -641,5 +642,174 @@ def test_ladder_knobs(box):
     assert manager.ladder(manager.store.get("a:7b")) == ["cpu", "refuse"]
     manager.breaker("a:7b").state = "open"
     data = admin.get("/admin/congestion").json()
-    assert data["breakers"][0]["model"] == "a:7b" and data["ladder_steps"] == ["refuse"]
+    assert data["breakers"][0]["model"] == "a:7b" and data["ladder_steps"] == ["refuse", "substitute"]
     assert admin.post("/admin/congestion/reset", json={}).json()["closed"] == ["a:7b"]
+
+
+# ── phase 4: substitution ────────────────────────────────────────────────────
+
+TOOLS = "{% if tools %}...{% endif %}"
+
+
+@pytest.fixture
+def subbox(tmp_path):
+    """big:30b pinned on GPU0 (14 GB) keeps want:8b (6 GB) out; GPU1 holds
+    loaded models that might serve it instead."""
+    settings = Settings(home=tmp_path)
+    sch = settings.scheduler
+    sch.min_residency, sch.parking, sch.affinity, sch.move_to_fit, sch.load_wait = 0, False, False, False, 0.6
+    store = model_store(tmp_path)
+    add_model(store, "big:30b", embedding=False)
+    add_model(store, "want:8b", embedding=False, chat_template=TOOLS, pad=4000)
+    add_model(store, "near:4b", embedding=False, chat_template=TOOLS, pad=2000)
+    add_model(store, "tiny:1b", embedding=False, ctx=2048, pad=1000)  # small window, no tools
+    add_model(store, "other:4b", embedding=False, chat_template=TOOLS, arch="llama", pad=2000)
+    add_model(store, "huge:9b", embedding=False, chat_template=TOOLS, pad=8000)  # larger than want
+    for name, dim in (("emb:a", 1024), ("emb:b", 1024), ("emb:c", 768)):
+        add_model(store, name, dim=dim)
+    host = FakeGpuHost({"big:30b": 14 * GB, "want:8b": 6 * GB, "near:4b": 3 * GB, "tiny:1b": GB,
+                        "other:4b": 3 * GB, "huge:9b": 5 * GB, "emb:a": 3 * GB, "emb:b": GB, "emb:c": GB})
+    settings.models["big:30b"] = ModelSettings(pin=True)
+    settings.models["emb:a"] = ModelSettings(device="CUDA0")
+    for name in ("near:4b", "tiny:1b", "other:4b", "huge:9b", "emb:b", "emb:c"):
+        settings.models[name] = ModelSettings(device="CUDA1")
+    manager = ModelManager(settings, store, engine_factory=host.engine, gpu_reader=host.read)
+
+    def estimate(model, spec, gpus):
+        devs = devices_of(spec.device)
+        return {d: host.sizes[model.name.display] // len(devs) for d in devs}
+
+    manager.estimate = estimate
+    return settings, manager, host
+
+
+def _serve(manager, name="want:8b", loaded=("near:4b", "tiny:1b", "other:4b", "huge:9b"), **needs):
+    from sallama.scheduler import RequestInfo, current_request
+
+    no_sub = needs.pop("no_substitute", False)
+
+    async def go():
+        for n in ("big:30b", *loaded):
+            await manager.load(n)
+        current_request.set(RequestInfo(needs={"prompt_tokens": 100, **needs}, no_substitute=no_sub))
+        try:
+            async with manager.use(name) as lease:
+                return lease.loaded.key, lease.routed_from
+        except ModelUnavailable as exc:
+            return "503", exc.reason
+
+    return run(manager, go)
+
+
+def _want(settings, subs):
+    settings.models["want:8b"] = ModelSettings(substitutes=subs)
+
+
+def test_auto_picks_the_largest_loaded_model_of_the_same_architecture(subbox):
+    settings, manager, host = subbox
+    _want(settings, ["auto"])
+    assert manager.substitute_candidates(manager.store.get("want:8b")) == []  # nothing loaded yet
+    assert _serve(manager) == ("near:4b", "want:8b")  # not huge (larger), not other (llama)
+    e = only(manager, "substituted")
+    assert e.model == "want:8b" and e.partner == "near:4b" and e.detail == "no_room"
+    assert attempts(host, "want:8b") == 0  # stepped down before trying
+
+
+def test_substitute_needs_the_window_vision_and_tools(subbox):
+    settings, manager, host = subbox
+    _want(settings, ["tiny:1b", "near:4b"])  # listed order wins
+    assert _serve(manager) == ("tiny:1b", "want:8b")
+    assert _serve(manager, prompt_tokens=5000) == ("near:4b", "want:8b")  # tiny's slot holds 1024
+    assert _serve(manager, tools=True) == ("near:4b", "want:8b")  # tiny's template has no tools
+    assert _serve(manager, vision=True) == ("503", "oom_failed")  # nobody has a projector
+
+
+def test_substitute_with_vision(subbox, tmp_path):
+    settings, manager, host = subbox
+    _want(settings, ["tiny:1b", "near:4b"])
+
+    async def go():
+        for n in ("big:30b", "near:4b", "tiny:1b"):
+            await manager.load(n)
+        manager._loaded["near:4b"].spec.projector = tmp_path / "mmproj.gguf"
+        return manager.substitute_candidates(manager.store.get("want:8b"), {"vision": True})
+
+    assert run(manager, go) == ["near:4b"]
+
+
+def test_substitution_is_opt_in_and_clients_can_refuse_it(subbox):
+    settings, manager, host = subbox
+    assert _serve(manager) == ("503", "oom_failed")  # no substitutes set: no early step-down either
+    assert "substituted" not in reasons(manager) and attempts(host, "want:8b") == 1
+    assert not any(e.detail == "stepping down the ladder" for e in manager.congestion.recent)
+    _want(settings, ["auto"])
+    assert _serve(manager, no_substitute=True) == ("503", "oom_failed")
+    _want(settings, ["auto"])
+    settings.models["want:8b"].on_congestion = ["refuse"]  # its ladder has no substitute step
+    assert _serve(manager) == ("503", "oom_failed")
+
+
+def test_listed_model_not_loaded_is_skipped(subbox):
+    settings, manager, host = subbox
+    _want(settings, ["huge:9b", "nope:1b", "near:4b"])
+    assert _serve(manager, loaded=("near:4b",)) == ("near:4b", "want:8b")  # huge not loaded: no load for it
+
+
+def test_embeddings_need_a_listed_model_of_the_same_size(subbox):
+    settings, manager, host = subbox
+    _want(settings, None)
+    loaded = ("emb:b", "emb:c")
+    settings.models["emb:a"] = ModelSettings(device="CUDA0", substitutes=["auto"])
+    assert _serve(manager, "emb:a", loaded) == ("503", "oom_failed")  # never auto for embeddings
+    settings.models["emb:a"] = ModelSettings(device="CUDA0", substitutes=["emb:c"])
+    assert _serve(manager, "emb:a", loaded) == ("503", "oom_failed")  # 768 vs 1024: another space
+    settings.models["emb:a"] = ModelSettings(device="CUDA0", substitutes=["emb:c", "emb:b"])
+    assert _serve(manager, "emb:a", loaded) == ("emb:b", "emb:a")
+
+
+def test_substituted_http_responses(subbox):
+    settings, manager, host = subbox
+    _want(settings, ["auto"])
+    msg = [{"role": "user", "content": "hi"}]
+    with TestClient(create_app(settings, manager.store, manager)) as api:
+        api.portal.call(manager.load, "big:30b")
+        api.portal.call(manager.load, "near:4b")
+        r = api.post("/v1/chat/completions", json={"model": "want:8b", "messages": msg})
+        assert r.status_code == 200, r.text
+        assert r.headers["X-Sallama-Routed-From"] == "want:8b" and r.headers["X-Sallama-Served-By"] == "near:4b"
+        assert r.json()["model"] == "want:8b"  # strict clients see the name they asked for
+        settings.scheduler.substitute_report = "model"
+        assert api.post("/v1/chat/completions", json={"model": "want:8b", "messages": msg}).json()["model"] == \
+            "near:4b"
+        r = api.post("/v1/chat/completions", json={"model": "want:8b", "messages": msg},
+                     headers={"X-Sallama-No-Substitute": "1"})
+        assert r.status_code == 503 and r.json()["error"]["code"] == "model_unavailable"
+        r = api.post("/v1/chat/completions", json={"model": "near:4b", "messages": msg})
+        assert "X-Sallama-Routed-From" not in r.headers  # asked for what served it
+        settings.models["emb:a"] = ModelSettings(device="CUDA0", substitutes=["emb:b"])
+        api.portal.call(manager.load, "emb:b")
+        r = api.post("/api/embed", json={"model": "emb:a", "input": "x"})
+        assert r.status_code == 200 and r.headers["X-Sallama-Served-By"] == "emb:b"
+        assert r.json()["model"] == "emb:a"
+        r = api.post("/v1/embeddings", json={"model": "emb:a", "input": "x"})
+        assert r.status_code == 200 and r.headers["X-Sallama-Served-By"] == "emb:b"
+
+
+def test_substitute_knobs(subbox):
+    from sallama.config import parse_substitutes
+
+    settings, manager, host = subbox
+    assert parse_substitutes("auto") == ["auto"] and parse_substitutes("off") == []
+    assert parse_substitutes("a:1, b:2,a:1") == ["a:1", "b:2"]
+    with pytest.raises(ValueError):
+        parse_substitutes("auto,a:1")
+    settings.config_path = settings.home / "config.yaml"
+    admin = TestClient(create_admin_app(settings, manager.store, manager))
+    r = admin.post("/admin/set", json={"model": "want:8b", "key": "substitutes", "value": "near:4b,tiny:1b"})
+    assert r.status_code == 200, r.text
+    assert manager.model_settings(manager.store.get("want:8b")).substitutes == ["near:4b", "tiny:1b"]
+    admin.post("/admin/set", json={"model": "want:8b", "key": "substitutes", "value": "off"})
+    assert manager.model_settings(manager.store.get("want:8b")).substitutes == []
+    r = admin.post("/admin/scheduler/set", json={"key": "substitute_report", "value": "model"})
+    assert r.status_code == 200 and settings.scheduler.substitute_report == "model"
+    assert admin.post("/admin/scheduler/set", json={"key": "substitute_report", "value": "x"}).status_code == 400

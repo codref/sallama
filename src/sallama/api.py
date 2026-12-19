@@ -58,6 +58,7 @@ async def embed(
     started = time.monotonic()
     requested_at = time.time()
     async with manager.use(model_name, keep_alive) as loaded:
+        served = _routed_headers(loaded)
         engine = loaded.engine
         # Loaded by this request: report the load time, as Ollama does.
         load_s = engine.load_seconds if engine.loaded_at >= requested_at else 0.0
@@ -84,6 +85,7 @@ async def embed(
         "prompt_eval_count": tokens,
         "total_duration": int((time.monotonic() - started) * 1e9),
         "load_duration": int(load_s * 1e9),
+        "_headers": served,  # popped by the endpoints: who served it, if another model did
     }
 
 
@@ -117,8 +119,42 @@ def _session(body: dict) -> sessions.Session | None:
 
 
 def _window_header(lease) -> dict[str, str]:
-    """The window the request ran with, so clients can size their prompts."""
-    return {"X-Context-Window": str(lease.spec.ctx_per_slot)}
+    """The window the request ran with, so clients can size their prompts;
+    and, when another model served it (M6 substitution), which."""
+    headers = {"X-Context-Window": str(lease.spec.ctx_per_slot)}
+    headers.update(_routed_headers(lease))
+    return headers
+
+
+def _routed_headers(lease) -> dict[str, str]:
+    if not getattr(lease, "routed_from", None):
+        return {}
+    return {"X-Sallama-Routed-From": lease.routed_from, "X-Sallama-Served-By": lease.loaded.key}
+
+
+def _reported_name(manager: ModelManager, name: str, lease) -> str:
+    """The model name a response carries: the one asked for, unless
+    ``substitute_report`` is "model" and another model answered."""
+    if getattr(lease, "routed_from", None) and manager.settings.scheduler.substitute_report == "model":
+        return lease.loaded.model.name.display
+    return name
+
+
+def _note_needs(body: dict) -> None:
+    """What a model serving this request in place of the named one must take
+    (M6): an estimate of the prompt's tokens (generous: 3 characters a
+    token, plus the reply limit), images, tools."""
+    info = current_request.get()
+    if info is None:
+        return
+    messages = body.get("messages") if isinstance(body.get("messages"), list) else []
+    chars = len(json.dumps(messages, ensure_ascii=False)) if messages else len(str(body.get("prompt") or ""))
+    limit = body.get("max_tokens") or body.get("max_completion_tokens") or body.get("n_predict") or 0
+    vision = any(isinstance(m, dict) and isinstance(m.get("content"), list) and any(
+        isinstance(p, dict) and p.get("type") in ("image_url", "input_image") for p in m["content"])
+        for m in messages)
+    info.needs = {"prompt_tokens": chars // 3 + int(limit if isinstance(limit, int) and limit > 0 else 0),
+                  "vision": vision, "tools": bool(body.get("tools"))}
 
 
 def _usage_tokens(usage: dict | None) -> int:
@@ -138,6 +174,7 @@ async def _open_stream(manager: ModelManager, name: str, keep_alive, path: str, 
     """
     stack = contextlib.AsyncExitStack()
     requested_at = time.time()
+    _note_needs(body)
     try:
         lease = await stack.enter_async_context(manager.use(name, keep_alive, session=_session(body)))
         engine = lease.engine
@@ -186,7 +223,7 @@ async def ollama_reply(
 ):
     """Run a streamed upstream request; answer in Ollama's format."""
     stack, resp, load_s, lease = await _open_stream(manager, name, keep_alive, path, up)
-    conv = chat.OllamaStream(name, generate=generate, load_seconds=load_s)
+    conv = chat.OllamaStream(_reported_name(manager, name, lease), generate=generate, load_seconds=load_s)
 
     async def close() -> None:
         lease.tokens = _usage_tokens(conv.usage)
@@ -326,6 +363,7 @@ class _WhoIsAsking:
             user_agent=headers.get("user-agent", ""),
             header=headers.get("x-sallama-priority") or headers.get("x-sallm-priority"),
             session_header=headers.get("x-session-id"),
+            no_substitute=(headers.get("x-sallama-no-substitute") or "").strip().lower() in ("1", "true", "yes", "on"),
         )
         token = current_request.set(info)
         try:
@@ -505,7 +543,8 @@ def create_app(
             dimensions=body.get("dimensions"),
             keep_alive=body.get("keep_alive"),
         )
-        return {"model": name, **result}
+        headers = result.pop("_headers")
+        return JSONResponse({"model": name, **result}, headers=headers)
 
     @app.post("/api/embeddings")
     async def api_embeddings_legacy(request: Request):
@@ -513,7 +552,7 @@ def create_app(
         body = await _json(request)
         name = _name_from(body)
         result = await embed(manager, name, [str(body.get("prompt", ""))], keep_alive=body.get("keep_alive"))
-        return {"embedding": result["embeddings"][0]}
+        return JSONResponse({"embedding": result["embeddings"][0]}, headers=result["_headers"])
 
     @app.post("/api/pull")
     async def api_pull(request: Request):
@@ -621,6 +660,7 @@ def create_app(
         name = _name_from(body)
         inputs = _texts(body.get("input"), allow_tokens=True)
         result = await embed(manager, name, inputs, dimensions=body.get("dimensions"))
+        headers = result.pop("_headers")
         as_b64 = body.get("encoding_format") == "base64"
 
         def encode(vec):
@@ -628,7 +668,7 @@ def create_app(
                 return base64.b64encode(struct.pack(f"<{len(vec)}f", *vec)).decode()
             return vec
 
-        return {
+        out = {
             "object": "list",
             "data": [
                 {"object": "embedding", "index": i, "embedding": encode(v)}
@@ -637,6 +677,7 @@ def create_app(
             "model": name,
             "usage": {"prompt_tokens": result["prompt_eval_count"], "total_tokens": result["prompt_eval_count"]},
         }
+        return JSONResponse(out, headers=headers)
 
     audio.add_routes(app, settings, store, manager)  # before the /v1/{rest} catch-all
 
@@ -671,11 +712,14 @@ def create_app(
             )
 
         if not up.get("stream"):
+            _note_needs(up)
             try:
                 async with manager.use(name, keep_alive, session=_session(up)) as lease:
                     reply = await lease.engine.request(path, lease.body(up))
                     lease.tokens = _usage_tokens(reply.get("usage"))
                     headers = _window_header(lease)
+                    if lease.routed_from and isinstance(reply, dict):
+                        reply["model"] = _reported_name(manager, name, lease)
             except Exception as exc:
                 record(None, str(exc)[:300])
                 raise
@@ -718,7 +762,9 @@ def create_app(
         name = _name_from(body)
         store.get(name)
         keep_alive = body.pop("keep_alive", None)
+        _note_needs(body)
         async with manager.use(name, keep_alive, session=_session(body)) as lease:
-            return JSONResponse(await lease.engine.request(f"/v1/{rest}", lease.body({**body, "model": name})))
+            return JSONResponse(await lease.engine.request(f"/v1/{rest}", lease.body({**body, "model": name})),
+                                headers=_routed_headers(lease))
 
     return app
