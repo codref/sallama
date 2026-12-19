@@ -1,0 +1,280 @@
+"""M6 phase 1: memory congestion is recorded with its cause (PLAN.md §8)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+
+import pytest
+from fastapi.testclient import TestClient
+
+from sallama.admin import create_admin_app
+from sallama.api import create_app
+from sallama.config import ModelSettings, Settings
+from sallama.congestion import CongestionLog, Event, recommend
+from sallama.engine import OutOfMemory, load_error
+from sallama.manager import SAFETY, ModelManager
+from sallama.scheduler import devices_of
+
+from helpers import GB, FakeGpuHost, add_model, model_store
+
+SIZES = {"a:7b": 10 * GB, "b:7b": 10 * GB, "small:1b": 4 * GB, "big:30b": 14 * GB}
+
+
+@pytest.fixture
+def box(tmp_path):
+    settings = Settings(home=tmp_path)
+    sch = settings.scheduler
+    sch.min_residency, sch.parking, sch.affinity, sch.move_to_fit, sch.load_wait = 0, False, False, False, 0.6
+    store = model_store(tmp_path)
+    for name in SIZES:
+        add_model(store, name, embedding=False)
+    host = FakeGpuHost(dict(SIZES))
+    manager = ModelManager(settings, store, engine_factory=host.engine, gpu_reader=host.read)
+
+    def estimate(model, spec, gpus):  # right, unless a test says otherwise
+        devs = devices_of(spec.device)
+        return {d: host.sizes[model.name.display] // len(devs) for d in devs}
+
+    manager.estimate = estimate
+    return settings, manager, host
+
+
+def run(manager, fn):
+    async def go():
+        try:
+            return await fn()
+        finally:
+            await manager.shutdown()
+
+    return asyncio.run(go())
+
+
+def reasons(manager) -> list[str]:
+    return [e.reason for e in manager.congestion.recent if e.reason != "estimate"]
+
+
+def only(manager, reason) -> Event:
+    [e] = [e for e in manager.congestion.recent if e.reason == reason]
+    return e
+
+
+# ── the race: memory taken between the decision and the load ─────────────────
+
+def test_memory_taken_mid_load_is_recorded_as_oom_retry(box):
+    settings, manager, host = box
+
+    async def go():
+        await manager.load("a:7b")  # 10 GB on GPU0: 6 GB left, small:1b (4 GB) fits by estimate
+
+        async def grab(spec):  # another process takes 3 GB while small:1b loads
+            if spec.name == "small:1b" and not host.external:
+                host.external[0] = 3 * GB
+
+        host.before_alloc = grab
+        await manager.load("small:1b")
+        return sorted(manager._loaded)
+
+    assert run(manager, go) == ["small:1b"]  # a:7b went to make room on the retry
+    assert reasons(manager) == ["evicted_for", "oom_retry"]
+    e = only(manager, "oom_retry")
+    assert e.need == {0: 4 * GB} and e.victims == ["a:7b"] and e.device == "CUDA0"
+    assert e.free[0] == 6 * GB - SAFETY  # what the decision saw
+    assert e.other == {0: 0, 1: 0}  # nobody else at decision time
+    assert e.free_at_failure[0] == 3 * GB  # 3 GB gone by the time it loaded
+    assert "out of memory" in e.detail
+    assert only(manager, "evicted_for").partner == "small:1b"
+
+
+def test_stale_reading_then_oom_retry(box):
+    """nvidia-smi read before an outside process grew: the same race."""
+    settings, manager, host = box
+
+    async def go():
+        await manager.load("a:7b")
+        host.freeze()  # the reader still says 6 GB free on GPU0
+        host.external[0] = 4 * GB
+        await manager.load("small:1b")
+
+    run(manager, go)
+    e = only(manager, "oom_retry")
+    assert e.free[0] == 6 * GB - SAFETY and e.free_at_failure[0] == 6 * GB  # stale both times (raw, no margin)
+    assert e.victims == ["a:7b"]
+
+
+# ── failures ─────────────────────────────────────────────────────────────────
+
+def test_pinned_model_in_the_way_fails_with_oom_failed(box):
+    settings, manager, host = box
+    settings.models["big:30b"] = ModelSettings(pin=True)
+
+    async def go():
+        await manager.load("big:30b")  # 14 GB on GPU0, pinned
+        await manager.load("small:1b")
+
+    with pytest.raises(OutOfMemory) as info:
+        run(manager, go)
+    assert getattr(info.value, "congestion_recorded", False)
+    assert reasons(manager) == ["no_room", "oom_failed"]
+    no_room = only(manager, "no_room")
+    assert no_room.blocked == ["big:30b"] and no_room.victims == []
+    assert only(manager, "oom_failed").need == {0: 4 * GB}
+    load = manager.stats.recent(kind="load")[-1]
+    assert load["model"] == "small:1b" and load["ok"] is False
+
+
+def test_busy_model_in_the_way_times_out(box):
+    settings, manager, host = box
+
+    async def go():
+        await manager.load("a:7b")
+        async with manager.use("a:7b"):  # busy: cannot be evicted
+            await manager.load("b:7b")
+
+    started = time.monotonic()
+    with pytest.raises(OutOfMemory):
+        run(manager, go)
+    assert time.monotonic() - started >= settings.scheduler.load_wait
+    assert reasons(manager) == ["no_room", "oom_retry", "load_wait_timeout"]
+    assert "waiting for busy models" in only(manager, "oom_retry").detail
+    assert only(manager, "no_room").blocked == ["a:7b"]
+
+
+# ── thrash ───────────────────────────────────────────────────────────────────
+
+def test_two_models_evicting_each_other_is_thrash(box):
+    settings, manager, host = box
+
+    async def go():
+        for name in ("a:7b", "b:7b", "a:7b", "b:7b"):  # both on GPU0, 10 GB each
+            await manager.load(name)
+
+    run(manager, go)
+    assert reasons(manager) == ["evicted_for", "evicted_for", "thrash", "evicted_for", "thrash"]
+    thrash = [e for e in manager.congestion.recent if e.reason == "thrash"]
+    assert [(e.model, e.partner) for e in thrash] == [("a:7b", "b:7b"), ("b:7b", "a:7b")]
+    [hint] = [r for r in recommend(list(manager.congestion.recent)) if r["kind"] == "thrash"]
+    assert hint["count"] == 2 and "a:7b and b:7b" in hint["text"]
+
+
+def test_no_thrash_after_the_cooldown(box):
+    settings, manager, host = box
+    settings.scheduler.cooldown = 0
+
+    async def go():
+        for name in ("a:7b", "b:7b", "a:7b"):
+            await manager.load(name)
+
+    run(manager, go)
+    assert "thrash" not in reasons(manager)
+
+
+# ── hidden shortage: layers moved to RAM ─────────────────────────────────────
+
+def test_partial_offload_is_recorded(box):
+    settings, manager, host = box
+    host.fit = True
+    host.external[0] = 8 * GB
+
+    async def go():
+        await manager.load("a:7b")  # 10 GB, 8 GB free: loads with a fifth of its layers in RAM
+
+    run(manager, go)
+    assert reasons(manager) == ["no_room", "partial_offload"]
+    assert only(manager, "partial_offload").detail == "32/40 layers on GPU"
+
+
+def test_partial_offload_of_a_model_larger_than_its_cards_is_not_congestion(box):
+    settings, manager, host = box
+    host.fit = True
+    host.external[0] = 8 * GB
+    manager._file_size = lambda path: 30 * GB  # weights larger than the card: spills by design
+
+    run(manager, lambda: manager.load("a:7b"))
+    assert "partial_offload" not in reasons(manager)
+
+
+def test_offload_parsed_from_llama_server_log(tmp_path):
+    from sallama.config import EngineSettings
+    from sallama.engine import LlamaServer, ModelSpec
+
+    engine = LlamaServer(ModelSpec(name="m:1", kind="completion", weights=tmp_path / "w", ctx_size=4096), EngineSettings(), tmp_path)
+    engine.log_path.write_text("old run\nload_tensors: offloaded 49/49 layers to GPU\n")
+    engine._log_start = engine.log_path.stat().st_size
+    assert engine.offload() is None  # nothing said since this start
+    with open(engine.log_path, "a") as f:
+        f.write("llama_params_fit: fitting\nload_tensors: offloaded 31/49 layers to GPU\n")
+    assert engine.offload() == (31, 49)
+    assert isinstance(load_error("m:1", 1, "cudaMalloc failed: out of memory"), OutOfMemory)
+
+
+# ── estimate vs measured ─────────────────────────────────────────────────────
+
+def test_estimate_error_is_recorded(box):
+    settings, manager, host = box
+    manager.estimate = lambda model, spec, gpus: {0: 6 * GB}  # 4 GB low
+
+    async def go():
+        await manager.load("a:7b")
+        await asyncio.sleep(1.3)  # the measurement runs a second after the load
+
+    run(manager, go)
+    e = only(manager, "estimate")
+    assert e.need == {0: 6 * GB} and e.measured == {0: 10 * GB}
+    assert manager.congestion.estimate_error[("a:7b", 0)] == 4 * GB
+
+
+# ── the log ──────────────────────────────────────────────────────────────────
+
+def test_log_survives_restart_and_prunes_old_days(tmp_path):
+    folder = tmp_path / "congestion"
+    log = CongestionLog(folder, keep_days=2)
+    log.add("a:7b", "oom_failed", need={0: GB}, client="pawn")
+    log.add("a:7b", "evicted_for", partner="b:7b")
+    old = folder / "congestion-20000101.jsonl"
+    old.write_text(json.dumps({"at": 1, "model": "x", "reason": "thrash"}) + "\n")
+    log.prune()
+    assert not old.exists()
+
+    again = CongestionLog(folder)
+    events = again.history(time.time() - 60)
+    assert [e.reason for e in events] == ["oom_failed", "evicted_for"]
+    assert events[0].need == {0: GB} and events[0].client == "pawn"
+    s = again.summary(time.time() - 60)
+    [m] = s["models"]
+    assert m["model"] == "a:7b" and m["failures"] == 1 and m["clients"] == {"pawn": 1}
+    assert m["counts"] == {"oom_failed": 1, "evicted_for": 1} and m["partners"] == {"b:7b": 1}
+    assert again.history(time.time() + 60) == []
+
+
+def test_recommendations_name_the_cause():
+    now = time.time()
+    ev = [Event(now, "small:1b", "oom_retry", client="pawn", need={0: 4 * GB}, free={0: 6 * GB},
+                free_at_failure={0: 3 * GB}) for _ in range(3)]
+    ev.append(Event(now, "small:1b", "oom_failed", client="pawn", other={0: 2 * GB}))
+    ev.append(Event(now, "stt/x", "work_oom"))
+    [oom, work] = recommend(ev)
+    assert oom["kind"] == "oom" and oom["count"] == 4 and "client pawn" in oom["text"]
+    assert "fell by up to 3.0 GB" in oom["text"] and "1 load(s) failed" in oom["text"]
+    assert work["kind"] == "work_oom"
+
+
+# ── metrics and the admin API ────────────────────────────────────────────────
+
+def test_admin_and_metrics(box):
+    settings, manager, host = box
+    manager.congestion.add("a:7b", "oom_failed", client="pawn")
+    manager.congestion.add("a:7b", "estimate", need={0: 6 * GB}, measured={0: 10 * GB})
+    admin = TestClient(create_admin_app(settings, manager.store, manager))
+    data = admin.get("/admin/congestion", params={"since": 600}).json()
+    assert data["window"] == 600 and data["models"][0]["failures"] == 1
+    assert data["models"][0]["estimate_error"] == {"0": 4 * GB}
+    assert [e["reason"] for e in data["recent"]] == ["oom_failed"]
+    assert {"model": "a:7b", "reason": "oom_failed", "count": 1} in data["totals_since_start"]
+    assert admin.get("/admin/scheduler").json()["knobs"]["congestion_log_days"] == 14
+    with TestClient(create_app(settings, manager.store, manager)) as api:
+        text = api.get("/metrics").text
+    assert 'sallama_congestion_total{model="a:7b",reason="oom_failed"} 1' in text
+    assert 'sallama_estimate_error_bytes{model="a:7b",gpu="0"} 4000000000' in text
+    assert "reason=\"estimate\"" not in text

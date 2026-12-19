@@ -118,6 +118,7 @@ def create_admin_app(settings: Settings, store: Store, manager: ModelManager) ->
             "page_cache_gb": sch.page_cache_bytes / 1e9, "ram_reserve_gb": sch.ram_reserve_bytes / 1e9,
             "move_to_fit": sch.move_to_fit, "load_wait": sch.load_wait,
             "affinity": sch.affinity, "park_min_tokens": sch.park_min_tokens,
+            "congestion_log_days": sch.congestion_log_days,
             "default_priority": settings.default_priority,
         }
 
@@ -269,6 +270,15 @@ def create_admin_app(settings: Settings, store: Store, manager: ModelManager) ->
             "pins": pins,
             "knobs": knobs(),
         }
+
+    @app.get("/admin/congestion")
+    async def congestion(since: float = 24 * 3600, model: str | None = None, recent: int = 50):
+        """Memory congestion over the last ``since`` seconds: counts per model,
+        recent events, estimate error and recommendations (M6)."""
+        start = time.time() - max(1.0, since)
+        data = await asyncio.to_thread(manager.congestion.summary, start, model, max(1, min(recent, 1000)))
+        return {**data, "window": since, "totals_since_start": [
+            {"model": m, "reason": r, "count": n} for (m, r), n in sorted(manager.congestion.totals.items())]}
 
     @app.get("/admin/logs")
     async def logs(model: str | None = None, lines: int = 200):

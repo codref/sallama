@@ -10,6 +10,7 @@ import asyncio
 import contextlib
 import json
 import os
+import re
 import socket
 import time
 from collections.abc import AsyncIterator
@@ -45,6 +46,9 @@ def load_error(name: str, code: int | None, log_tail: str) -> EngineError:
     if any(m in text for m in _OOM_MARKERS):
         return OutOfMemory(f"{name} does not fit in free GPU memory ({detail})")
     return EngineError(f"llama-server for {name} exited (code {code}): {detail}")
+
+
+_OFFLOAD = re.compile(r"offloaded (\d+)/(\d+) layers to GPU")
 
 
 class UpstreamError(EngineError):
@@ -263,6 +267,13 @@ class LlamaServer:
                 pass
             await asyncio.sleep(0.2)
         raise EngineError(f"{self.spec.name} did not load within {timeout:.0f}s:\n{self.log_tail()}")
+
+    def offload(self) -> tuple[int, int] | None:
+        """(layers on the GPU, layers in all) from this start's log, as
+        llama-server prints them ("offloaded 30/49 layers to GPU"); None if
+        it did not say. Fewer than all: --fit put the rest in RAM."""
+        found = _OFFLOAD.findall(self.log_tail(2000))
+        return (int(found[-1][0]), int(found[-1][1])) if found else None
 
     def log_tail(self, lines: int = 20) -> str:
         """Last lines written since this start (the file keeps older runs)."""

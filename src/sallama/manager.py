@@ -41,6 +41,7 @@ from pathlib import Path
 
 from . import gguf, speech
 from .config import Settings, parse_keep_alive  # noqa: F401 (re-exported)
+from .congestion import CongestionLog
 from .cooldown import Parking, resident_fraction, warm
 from .engine import LlamaServer, ModelSpec, OutOfMemory
 from .gpu import gpu_status, ram_status
@@ -193,6 +194,11 @@ class ModelManager:
         # Speech placement events since start (metrics): runs on the CPU
         # instead of a GPU, retries after out-of-memory, split transcriptions.
         self.speech_counters: dict[str, int] = defaultdict(int)
+        # Memory congestion (M6): events, the last placement decision per
+        # instance (what it needed and what was free), and who evicted whom.
+        self.congestion = CongestionLog(settings.home / "congestion", settings.scheduler.congestion_log_days)
+        self._decision: dict[str, dict] = {}
+        self._evicted_for: dict[str, tuple[str, float]] = {}
 
     def _default_engine(self, spec: ModelSpec):
         if spec.kind in speech.FAMILIES:
@@ -344,14 +350,17 @@ class ModelManager:
                 need[d] = int(totals[d] * SPILL_SHARE)
         return need
 
-    async def _measure(self, key: str, engine, spec: ModelSpec) -> None:
-        """Record what the engine really uses per GPU, for the next estimate."""
+    async def _measure(self, key: str, engine, spec: ModelSpec, estimated: dict[int, int] | None = None) -> None:
+        """Record what the engine really uses per GPU, for the next estimate,
+        and how far the estimate it was placed by was off."""
         await asyncio.sleep(1.0)
         pid = getattr(engine, "pid", None)
         if not pid or not engine.alive:
             return
         gpus = await asyncio.to_thread(self._gpu_reader)
         used = {g["index"]: g["pids"][pid] for g in gpus if pid in g.get("pids", {})}
+        if used and estimated:
+            self.congestion.add(key, "estimate", device=spec.device or "", need=dict(estimated), measured=used)
         if used:
             self.measured[self._measure_key(spec)] = used
             await asyncio.to_thread(self._write_measured)
@@ -566,6 +575,7 @@ class ModelManager:
         finally:
             self.loading.discard(key)
         self.stats.load(key, engine.load_seconds)
+        self._check_offload(key, engine, spec, model)
         restored, owners = 0, {}
         if spec.slot_dir is not None:
             try:
@@ -584,7 +594,7 @@ class ModelManager:
         self._loaded[key] = loaded
         self.gate(key).set_capacity(spec.parallel)
         self.unloaded_at.pop(key, None)
-        self._spawn(self._measure(key, engine, spec))
+        self._spawn(self._measure(key, engine, spec, (self._decision.get(key) or {}).get("need")))
         return loaded
 
     def _placements(self, model: Model, spec: ModelSpec, gpus: list[dict]) -> list[tuple[ModelSpec, bool]]:
@@ -599,17 +609,71 @@ class ModelManager:
                     options.append((replace(spec, device=f"CUDA{g['index']}"), True))
         return options
 
+    # ── congestion (M6) ──────────────────────────────────────────────────
+    def congestion_event(self, model: str, reason: str, **fields):
+        """Record a congestion event; priority and client come from the
+        request being served, if any."""
+        info = current_request.get()
+        if info is not None:
+            fields.setdefault("priority", info.priority)
+            fields.setdefault("client", info.label)
+        return self.congestion.add(model, reason, **fields)
+
+    def _other_vram(self, gpus: list[dict]) -> dict[int, int]:
+        """Per GPU: memory held by processes sallama did not start."""
+        ours = {getattr(item.engine, "pid", None) for item in self._loaded.values()} - {None}
+        return {g["index"]: max(0, g["used"] - sum(b for p, b in g.get("pids", {}).items() if p in ours))
+                for g in gpus}
+
+    def _decided(self, key: str) -> dict:
+        """Fields of the last placement decision for ``key``, for an event."""
+        d = self._decision.get(key) or {}
+        return {k: d[k] for k in ("device", "need", "free", "other", "blocked") if d.get(k)}
+
+    async def _evict_for(self, victim: str, key: str) -> bool:
+        """Unload ``victim`` to make room for ``key``; record it, and a
+        thrash when ``key`` was itself unloaded for ``victim`` recently."""
+        if not await self.unload(victim, f"evicted for {key}"):
+            return False
+        now = time.time()
+        self.congestion_event(victim, "evicted_for", partner=key)
+        prev = self._evicted_for.get(key)
+        if prev and prev[0] == victim and now - prev[1] <= self.settings.scheduler.cooldown:
+            self.congestion_event(key, "thrash", partner=victim, **self._decided(key),
+                                  detail=f"{key} was unloaded for {victim} {now - prev[1]:.0f} s ago")
+        self._evicted_for[victim] = (key, now)
+        return True
+
+    def _check_offload(self, key: str, engine, spec: ModelSpec, model: Model) -> None:
+        """Record a load that put layers in RAM to fit (llama-server --fit),
+        unless the model is larger than its cards anyway."""
+        offload = getattr(engine, "offload", None)
+        layers = offload() if callable(offload) else None
+        if not layers or layers[0] >= layers[1]:
+            return
+        totals = (self._decision.get(key) or {}).get("totals") or {}
+        target = devices_of(spec.device, len(totals) or 2)
+        room = sum(totals.get(d, 0) for d in target) - SAFETY * len(target)
+        size = sum(self._file_size(p) for p in self.weight_files(model)) or model.size
+        if totals and size >= room:
+            return  # spills by design
+        self.congestion_event(key, "partial_offload", **self._decided(key),
+                              detail=f"{layers[0]}/{layers[1]} layers on GPU")
+
     async def _make_room(self, model: Model, spec: ModelSpec, priority: str,
                          fixed: bool = False) -> tuple[ModelSpec, bool]:
         """Pick a placement and unload what is in its way (by estimate)."""
+        key = spec.name
+        self._decision[key] = {"device": spec.device or "", "at": time.time()}
         if (spec.device or "").lower() == "cpu":
             return spec, False
         gpus = await asyncio.to_thread(self._gpu_reader)
         if not gpus:
             return spec, False  # no GPU readings: rely on the out-of-memory retry
-        key = spec.name
         now = time.time()
         free = {g["index"]: g["total"] - g["used"] - SAFETY for g in gpus}
+        other = self._other_vram(gpus)
+        totals = {g["index"]: g["total"] for g in gpus}
         residents = self.residents(gpus, exclude=key)
         first = None
         for option, auto in ([(spec, False)] if fixed else self._placements(model, spec, gpus)):
@@ -619,22 +683,32 @@ class ModelManager:
             if not choice.victims and choice.enough:
                 if auto:
                     log.info("placing %s on %s: fits there without unloading anything", key, option.device)
+                self._decision[key] = {"device": option.device or "", "need": need, "free": free, "other": other,
+                                       "totals": totals, "at": now}
                 return option, auto
             if first is None:
                 first = (option, auto, choice, need)
         option, auto, choice, need = first
+        self._decision[key] = {"device": option.device or "", "need": need, "free": free, "other": other,
+                               "totals": totals, "blocked": list(choice.blocked), "at": now}
         for victim in choice.victims:
             log.info("unloading %s to make room for %s (%s)", victim, key, priority)
-            await self.unload(victim, f"evicted for {key}")
+            await self._evict_for(victim, key)
         if not choice.enough:
             log.info("%s may not fit by estimate (needs %s GB; in the way but kept: %s); trying anyway",
                      key, {d: round(b / 1e9, 1) for d, b in need.items()}, ", ".join(choice.blocked) or "none")
+            self.congestion_event(key, "no_room", victims=list(choice.victims), **self._decided(key))
         return option, auto
+
+    async def _free_now(self) -> dict[int, int]:
+        gpus = await asyncio.to_thread(self._gpu_reader)
+        return {g["index"]: g["total"] - g["used"] for g in gpus}
 
     async def _start(self, spec: ModelSpec, priority: str):
         deadline = time.monotonic() + self.settings.scheduler.load_wait
         if spec.slot_dir is not None:
             spec.slot_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        waited = 0
         while True:
             engine = self._engine_factory(spec)
             log.info("loading %s (%s, ctx %d, device %s)", spec.name, spec.kind, spec.ctx_size, spec.device)
@@ -643,15 +717,28 @@ class ModelManager:
                 await engine.start()
                 return engine
             except OutOfMemory as exc:
+                key = spec.name
+                free_now = await self._free_now()
                 victim = await self._evict_one(spec, priority)
                 if victim is not None:
-                    log.info("%s did not fit; unloaded %s to make room", spec.name, victim)
+                    log.info("%s did not fit; unloaded %s to make room", key, victim)
+                    self.congestion_event(key, "oom_retry", victims=[victim], free_at_failure=free_now,
+                                          **self._decided(key), detail=str(exc)[:300])
                     continue
-                if time.monotonic() < deadline and self._waitable(spec):
-                    log.info("%s did not fit; waiting for busy models to finish", spec.name)
+                waitable = self._waitable(spec)
+                if time.monotonic() < deadline and waitable:
+                    if not waited:
+                        log.info("%s did not fit; waiting for busy models to finish", key)
+                        self.congestion_event(key, "oom_retry", free_at_failure=free_now, **self._decided(key),
+                                              detail="waiting for busy models: " + str(exc)[:250])
+                    waited += 1
                     await asyncio.sleep(0.5)
                     continue
-                self.stats.load(spec.name, time.monotonic() - started, ok=False, error=str(exc)[:300])
+                self.stats.load(key, time.monotonic() - started, ok=False, error=str(exc)[:300])
+                reason = "load_wait_timeout" if waitable else "oom_failed"
+                self.congestion_event(key, reason, free_at_failure=free_now, **self._decided(key),
+                                      detail=str(exc)[:300])
+                exc.congestion_recorded = True
                 raise
             except Exception as exc:
                 self.stats.load(spec.name, time.monotonic() - started, ok=False, error=str(exc)[:300])
@@ -672,7 +759,7 @@ class ModelManager:
         choice = choose_victims(need, {}, self.residents([], exclude=spec.name), time.time(),
                                 priority=priority, min_residency=self.settings.scheduler.min_residency)
         for victim in choice.victims:
-            if await self.unload(victim, f"evicted for {spec.name}"):
+            if await self._evict_for(victim, spec.name):
                 return victim
         return None
 
@@ -1012,6 +1099,7 @@ class ModelManager:
                         and now - self._pin_tried.get(key, 0) > 60):
                     self._spawn(self._load_pin(key))
             if tick % 6 == 1:
+                self.congestion.keep_days = self.settings.scheduler.congestion_log_days
                 try:
                     await self._cooldown_tick()
                 except Exception:

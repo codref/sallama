@@ -922,6 +922,180 @@ chunks, XTTS and command ASR. Built, not deployed.**
   the present). Ollama-registry `pull`, `list`, `ps`, `rm` are already done
   (M1).
 
+**M6 — Memory congestion (planned 2026-12-19, revised after review)**
+
+Problem: a model arrives that does not fit. `_make_room` estimates and
+evicts; `_start` then retries on `OutOfMemory`, evicting one more model each
+time and waiting up to `load_wait` (60 s), then fails with a generic 500.
+Nothing records how often this happens or why. Candidate causes, not yet
+told apart (phase 1 does that before any tuning):
+- a wrong estimate (the fixed `SAFETY` margin is 256 MB per GPU);
+- speech working memory growing after load, during a request: `_make_room`
+  reads `used` once and reserves nothing for it;
+- another process taking VRAM;
+- two models that cannot both fit evicting each other (thrash).
+
+Two ways it hides today:
+- llama-server runs with `--fit` and no `--n-gpu-layers`: short of memory it
+  moves layers to RAM and loads anyway, slow, with no `OutOfMemory`.
+- `device: cpu` passes `--device cpu` and leaves `CUDA_VISIBLE_DEVICES`
+  unset, so the engine likely still opens a CUDA context (~350 MB) on every
+  GPU, which `_make_room` (early return for CPU) does not count.
+
+Design (decided with the owner):
+- **Congestion events.** One log for LLM and speech (`audio.run` emits into
+  it too). Reasons:
+  - `oom_failed`: load failed after all retries;
+  - `load_wait_timeout`: gave up waiting for busy models;
+  - `partial_offload`: loaded, but layers went to RAM (from the load log
+    "offloaded N/M layers", or measured VRAM well below the estimate);
+  - `thrash`: a model reloaded within `cooldown` of being evicted for the
+    same partner (A↔B ping-pong);
+  - `evicted_for`: informational only, never counted by the breaker;
+  - `substituted`, `refused`, `demoted_cpu`: actions taken.
+
+  Each event records model, client, priority, need and free bytes per GPU
+  *at decision time* (in `_make_room`, not only after the failure),
+  victims, blocked models, and who else held VRAM (`gpu.vram_by_pid`, best
+  effort). Every load also records **estimate vs measured** (`_measure`):
+  the cheapest way to tell a wrong estimate from an outside process.
+  Stored as JSONL in the data dir with rotation (size cap plus retention
+  days). Prometheus `sallama_congestion_total{model,reason,action}` and
+  `sallama_estimate_error_bytes`. The existing speech counters
+  (`oom_retry`, `cpu_fallback` in `audio.py`, exported by `metrics.py`) are
+  folded in or kept with distinct names: no clash. `/admin/congestion`
+  returns per-model counts, recent events, estimate error and
+  recommendations ("X hit OOM 14 times, 9 from client Y"; "A and B
+  ping-pong on GPU0: pin one, or move one with `device`").
+- **Reserve speech working memory.** When computing free memory, subtract
+  the expected working memory (`work_need`) of busy speech residents still
+  running, not only what they use at the instant of the reading.
+- **Adaptive safety margin.** `SAFETY` grows per GPU from the observed
+  estimate error (e.g. p90 of measured minus estimated), within bounds, and
+  shrinks back as estimates hold. It is the cheapest congestion avoidance.
+- **Decide early, not after `load_wait`.** The ladder is entered in
+  `_make_room` when `choice.enough` is false. If what is in the way is pinned,
+  or busy and not freeing soon, step down at once; otherwise wait at most
+  `substitute_after` (seconds, short) before stepping down. `load_wait`
+  stays the ceiling for the last step only.
+- **Degradation ladder** `on_congestion`, default `[substitute, cpu,
+  refuse]`, used only when the model cannot be loaded (never instead of
+  normal eviction).
+  - *Substitute*: route to an already loaded compatible model. **Opt-in
+    by default**: a per-model `substitutes: [...]` list, or `auto` per
+    model (same kind and architecture family, loaded size not above the
+    requested one). Every candidate, listed or auto, must also have a
+    context window large enough for the prompt (else `InputTooLong`) and
+    the needed capabilities (vision projector if the request has images,
+    tools if it has tools). Embeddings are never substituted, even when
+    listed, unless the output dimensions match. The substituted turn does
+    not claim a slot or park a cache under the original model's session.
+    Response keeps the requested name in `model` by default (strict clients)
+    and names the real one in `X-Sallama-Routed-From`; setting
+    `substitute_report: header | model` changes that. Clients opt out with
+    `X-Sallama-No-Substitute`.
+  - *CPU*: run on CPU where the model allows it. A CPU engine gets
+    `CUDA_VISIBLE_DEVICES=""` and `--device none`, so it opens no CUDA
+    context; phase 4 verifies zero VRAM on every GPU, not only that it
+    starts.
+  - *Refuse*: the breaker below.
+- **Circuit breaker per instance** (model and placement, as `instance_key`).
+  Counts only `oom_failed` and `load_wait_timeout` (not evictions, not
+  thrash): `breaker_threshold` within `breaker_window` opens it. While open,
+  no VRAM is touched and requests get 503, `Retry-After` and error code
+  `model_unavailable` with the reason. Lower classes are refused first: an
+  open breaker still lets a `speech`/`interactive` request through as a
+  probe unless it opened on one of those. The cool-down grows exponentially
+  and always exceeds the OpenAI SDK's retry backoff, so automatic client
+  retries do not keep it open. Half-open: the first real request after the
+  cool-down is the probe, with a short `load_wait`; success closes it.
+- **Auto-pin to CPU.** `auto_demote: off | suggest | apply`, **default
+  `suggest`**, after `auto_demote_threshold` events. Only for models
+  allowed by `auto_demote_kinds` (default `[embedding]`) and under
+  `auto_demote_max_bytes`; a large chat model on CPU is not a remedy and is
+  never suggested. `suggest` shows it in the UI and the recommendations;
+  `apply` writes `device: cpu` and `pin: true` through `config_edit` and
+  hot-reloads.
+- **Knobs** (all through `/admin/scheduler/set` and `/admin/congestion`):
+  scheduler keys `on_congestion`, `substitute_after`, `substitute_report`,
+  `breaker_threshold`, `breaker_window`, `breaker_cooldown`, `auto_demote`,
+  `auto_demote_threshold`, `auto_demote_kinds`, `auto_demote_max_bytes`,
+  `safety_adaptive`, `congestion_log_days`; per-model `substitutes`,
+  `on_congestion`, `device`. TUI Scheduler screen gets a Congestion section
+  (breaker state, counts, estimate error, recommendations with apply); CLI
+  `sallama congestion`.
+- **Tests.** `FakeGpuHost` in `tests/helpers.py`: a VRAM ledger per GPU with
+  a capacity, an injectable external consumer, speech working memory that
+  grows during a request, `--fit` behaviour (load succeeds with layers moved
+  to RAM when short), readings that can be stale, and CPU placement that
+  always fits and uses no VRAM. It plugs into `ModelManager` through
+  `engine_factory` and `_gpu_reader`. Scenarios:
+  - an LLM load while a long transcription grows: the reservation prevents
+    OOM, or the event names speech growth as the cause;
+  - concurrent big models: early substitution, no 60 s wait;
+  - substitute rejected for a short context window or missing vision;
+  - embeddings never substituted;
+  - normal evictions do not trip the breaker; repeated `oom_failed` does,
+    and the half-open probe recovers it;
+  - the A↔B ping-pong produces `thrash` and a recommendation;
+  - partial offload is recorded;
+  - ladder falls through to CPU (zero VRAM), then refuse;
+  - auto-demote suggested for the embedder, never for a large chat model;
+  - an outside VRAM grab mid-load is recorded with the right cause;
+  - the adaptive margin grows after underestimates.
+
+Phases:
+1. `FakeGpuHost`, a test reproducing the race, the congestion log
+   (LLM and speech), estimate-vs-measured, `partial_offload` and `thrash`
+   detection, metrics, `/admin/congestion`.
+2. Speech working-memory reservation and adaptive `SAFETY`.
+3. Early ladder entry, breaker with 503 refusal, scheduler knobs.
+4. Substitution routing with compatibility checks and headers.
+5. CPU step (no CUDA context), auto-demote suggest/apply.
+6. TUI section and CLI command.
+
+Exit:
+- In the simulator, no request fails with a bare 500 for lack of memory:
+  each ends served, substituted, on CPU, or refused with a clear 503, and
+  none waits `load_wait` when an earlier step was available.
+- On the box: a replay of the real request log (`bench/replay.py`) shows
+  every congestion event in metrics and `/admin/congestion` with a cause,
+  and `deploy/check.sh` checks that a CPU-pinned model holds no VRAM.
+
+**M6 progress (2026-12-19): phase 1 built, not deployed.**
+- `congestion.py`: events in memory and in `home/congestion/congestion-
+  YYYYMMDD.jsonl` (kept `congestion_log_days`, default 14, a new scheduler
+  knob; 50 MB a day at most). Two reasons beyond the plan: `no_room` (by
+  estimate it does not fit even after the allowed evictions, tried anyway:
+  the point where phase 3 will decide early) and `oom_retry` (the engine ran
+  out of memory although the estimate said it fits: the race itself). Each
+  load-time event carries need/free/other per GPU at decision time and free
+  per GPU when the engine failed; their difference shows memory taken
+  mid-load or a stale reading.
+- Manager: `_make_room` keeps the decision per instance; evictions go
+  through `_evict_for` (records `evicted_for`, and `thrash` when A comes back
+  and evicts the B it was unloaded for, within `cooldown`); `_start`
+  records `oom_retry`, `oom_failed`, `load_wait_timeout`; a load whose log
+  says "offloaded N/M layers" with N < M is `partial_offload` unless the
+  weights are larger than its cards; `_measure` records estimate vs measured.
+- Speech: `work_oom` for an out-of-memory during the work (load failures are
+  already recorded at load), `cpu_fallback` when it ran on the CPU without
+  being configured to. The existing `speech_placement_total` metric is kept
+  as is (dashboard); congestion is a separate family, so no clash.
+- `/metrics`: `sallama_congestion_total{model,reason}`,
+  `sallama_estimate_error_bytes{model,gpu}`, `sallama_congestion_dropped_total`.
+  `/admin/congestion?since=&model=` returns per-model counts, failures,
+  clients, partners, estimate error, recent events, recommendations.
+- Tests: `FakeGpuHost` / `FakeGpuEngine` in `tests/helpers.py` (ledger per
+  GPU, external memory, `before_alloc` hook, `fit` mode, `grow`, frozen
+  readings); `tests/test_congestion.py` covers memory taken mid-load, a
+  stale reading, a pinned model in the way, a busy one until timeout,
+  thrash and its cool-down, partial offload (and not for an oversized
+  model), the log parse, estimate error, the day files, recommendations,
+  admin and metrics. 170 tests pass.
+- Not yet: the race has not been seen on the box with this logging; next is
+  running it there and reading `/admin/congestion` before phase 2.
+
 **Later, only if the numbers ask for it**: vLLM engine for safetensors models
 with high concurrency; MoE expert offload with ik_llama.cpp for
 `qwen4:35b-a3b`.

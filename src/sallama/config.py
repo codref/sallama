@@ -191,6 +191,8 @@ class SchedulerSettings:
     move_to_fit: bool = True
     # How long a load waits for busy models to finish when nothing else can make room.
     load_wait: float = 60.0
+    # Days of memory-congestion events kept on disk (congestion.py).
+    congestion_log_days: int = 14
 
 
 # Scheduler knobs that `sallama scheduler KEY VALUE` and the UI may change.
@@ -198,6 +200,7 @@ SCHEDULER_KEYS = {
     "min_residency": "duration", "cooldown": "duration", "parking": "bool", "park_ram_gb": "gb",
     "page_cache_gb": "gb", "ram_reserve_gb": "gb", "move_to_fit": "bool", "load_wait": "duration",
     "affinity": "bool", "park_min_tokens": "int", "default_priority": "priority",
+    "congestion_log_days": "int",
 }
 
 
@@ -344,8 +347,9 @@ def _scheduler_settings(raw: dict | None) -> SchedulerSettings:
     for key in ("parking", "move_to_fit", "affinity"):
         if raw.get(key) is not None:
             setattr(s, key, parse_bool(raw[key]))
-    if raw.get("park_min_tokens") is not None:
-        s.park_min_tokens = int(raw["park_min_tokens"])
+    for key in ("park_min_tokens", "congestion_log_days"):
+        if raw.get(key) is not None:
+            setattr(s, key, int(raw[key]))
     for key in ("park_ram", "page_cache", "ram_reserve"):
         if raw.get(f"{key}_gb") is not None:
             setattr(s, f"{key}_bytes", int(float(raw[f"{key}_gb"]) * 10**9))

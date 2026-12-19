@@ -209,6 +209,9 @@ def add_routes(app: FastAPI, settings: Settings, store: Store, manager: ModelMan
             except OutOfMemory as exc:
                 manager.stats.request(key, ok=False, error=str(exc)[:300], seconds=time.monotonic() - started)
                 last = exc
+                if not getattr(exc, "congestion_recorded", False):  # load failures are recorded at load
+                    manager.congestion_event(key, "work_oom", device=where, detail=(
+                        f"{seconds:.0f} s of audio: " if seconds else "") + str(exc)[:250])
                 if seconds > 0 and where.lower() != "cpu":
                     # It needed more than this GPU had free (at least what
                     # PyTorch tried to allocate): learn that much.
@@ -229,6 +232,10 @@ def add_routes(app: FastAPI, settings: Settings, store: Store, manager: ModelMan
                 manager.record_work(name, secs, work)
             if where.lower() == "cpu" and requested != "cpu":
                 counters["cpu_fallback"] += 1
+                if (manager.speech_device_of(model) or "").lower() != "cpu":  # not configured to: no GPU room
+                    gpus_tried = ", ".join(p or "default" for p in tried[:-1]) or "none (ranked out)"
+                    manager.congestion_event(key, "cpu_fallback", device="cpu",
+                                             detail=f"{seconds:.0f} s of audio; GPUs tried: {gpus_tried}")
             manager.stats.request(key, seconds=time.monotonic() - started)
             return result, where
         raise last or OutOfMemory(f"{name}: no device to run on")

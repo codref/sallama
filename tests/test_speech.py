@@ -480,6 +480,9 @@ def test_out_of_memory_moves_to_the_next_device(setup):
         assert r.status_code == 200 and r.headers["X-Sallama-Device"] == "cpu"
         assert manager.speech_counters["oom_retry"] == 2  # CUDA1, then CUDA0, then the CPU
         assert manager.speech_counters["cpu_fallback"] == 1
+        events = [(e.model, e.reason, e.device) for e in manager.congestion.recent]
+        assert [r for _, r, _ in events] == ["work_oom", "work_oom", "cpu_fallback"]  # M6: recorded with cause
+        assert events[-1][2] == "cpu" and "GPUs tried" in manager.congestion.recent[-1].detail
         settings.speech.cpu_fallback = False
         r = c.post("/v1/audio/transcriptions", files=files)
         assert r.status_code >= 500 and "out of memory" in r.text
