@@ -1130,6 +1130,53 @@ Exit:
   decided in the instant between the worker's placement and its first call
   does not see it.
 
+**M6 progress (2026-12-19): phase 3 built, not deployed.**
+- Circuit breaker per instance (`manager.breakers`, `congestion.Breaker`):
+  `breaker_threshold` (3) failed loads (`oom_failed`, `load_wait_timeout`)
+  within `breaker_window` (10 min) open it for `breaker_cooldown` (60 s),
+  doubling on each reopen up to an hour; 0 turns it off. While open, a
+  request that needs the model loaded gets `ModelUnavailable` (503) at once,
+  with no memory touched and no failure counted (event `refused`); a loaded
+  model is never refused. A request of a higher class than every failure
+  that opened it goes through as a probe. After the cool-down the first
+  request is a half-open probe with a short wait (10 s, at most
+  `load_wait`); others are refused meanwhile; success closes it, failure
+  reopens it for twice as long. Transitions are `breaker` events. An
+  operator's `/admin/load` closes it first; `POST /admin/congestion/reset`
+  closes one or all.
+- HTTP: any `OutOfMemory` is now 503, not 500. `ModelUnavailable` adds
+  `Retry-After` (the breaker's remaining cool-down, else up to 30 s) and code
+  `model_unavailable` (Ollama: top-level `code`; OpenAI: `error.code`, type
+  `server_error`). The OpenAI SDK honours `Retry-After`; its retries are
+  refused without counting, so they cannot keep the breaker open. A failed
+  load through `manager.use` also ends as `ModelUnavailable`; speech still
+  moves on to its next placement (it is an `OutOfMemory`).
+- Ladder: `on_congestion` (scheduler, default `substitute,cpu,refuse`, and
+  per model) is parsed and validated; "refuse" is always last. Steps are
+  pluggable (`manager.fallbacks`), none registered yet, so behaviour stays
+  as before until phases 4 and 5 add `substitute` and `cpu`. With steps
+  available, `use()` gives up early (`NoRoom`, internal): at once in
+  `_make_room` when it does not fit and nothing in the way can free up
+  (pinned, or nothing left to unload), before unloading anything; or after
+  `substitute_after` (5 s) waiting for busy models, instead of `load_wait`.
+  If no step applies it tries the load in full and refuses on failure; a
+  load that already failed is not tried twice. A request served by a step
+  claims no slot of its conversation there; `lease.routed_from` names the
+  model asked for (headers come with phase 4).
+- Knobs: `on_congestion`, `substitute_after`, `breaker_threshold`,
+  `breaker_window`, `breaker_cooldown`; per model `on_congestion`.
+  `/admin/congestion` adds `breakers` and `ladder_steps`; `/metrics`
+  `sallama_breaker_state{model,state}`; a recommendation for refusals.
+- Tests: opens after 3 failures and refuses without touching memory; off at
+  0; a higher class probes and reopens it twice as long; half-open refuses
+  during a probe, reopens on failure, closes on success; evictions and
+  thrash never trip it; operator load and reset close it; with a step
+  registered, a pinned model in the way steps down without a load attempt,
+  a busy one after `substitute_after` (not `load_wait`); no step applying
+  means a full try then 503; one attempt only after a failure; a model's
+  own `refuse` ladder skips steps; 503 bodies and `Retry-After` on both
+  APIs; knobs. 191 tests pass.
+
 **Later, only if the numbers ask for it**: vLLM engine for safetensors models
 with high concurrency; MoE expert offload with ik_llama.cpp for
 `qwen4:35b-a3b`.

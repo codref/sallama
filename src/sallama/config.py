@@ -155,6 +155,7 @@ class ModelSettings:
     draft: bool | None = None  # speculative decoding with the manifest's draft layer; None = on
     pin: bool | None = None  # always loaded, never evicted or unloaded when idle
     priority: str | None = None  # class of its requests unless a client rule or header says otherwise
+    on_congestion: list[str] | None = None  # its own ladder (M6); None: the scheduler's
 
 
 def _default_park_dir() -> Path:
@@ -197,6 +198,19 @@ class SchedulerSettings:
     # by (90th percentile), from 256 MB up to safety_max_bytes.
     safety_adaptive: bool = True
     safety_max_bytes: int = 2 * 10**9
+    # What to do when a model cannot be loaded (M6), in order: "substitute"
+    # (an already loaded compatible model), "cpu", "refuse" (503). Steps not
+    # available yet are skipped; "refuse" is always last.
+    on_congestion: list[str] = field(default_factory=lambda: list(LADDER_STEPS))
+    # How long a load waits for busy models before stepping down the ladder
+    # (load_wait stays the ceiling when only "refuse" is left).
+    substitute_after: float = 5.0
+    # Circuit breaker per model instance: this many failed loads (out of
+    # memory, gave up waiting) within breaker_window refuse it for
+    # breaker_cooldown, doubling each time it opens again; 0 turns it off.
+    breaker_threshold: int = 3
+    breaker_window: float = 10 * 60
+    breaker_cooldown: float = 60.0
 
 
 # Scheduler knobs that `sallama scheduler KEY VALUE` and the UI may change.
@@ -205,7 +219,27 @@ SCHEDULER_KEYS = {
     "page_cache_gb": "gb", "ram_reserve_gb": "gb", "move_to_fit": "bool", "load_wait": "duration",
     "affinity": "bool", "park_min_tokens": "int", "default_priority": "priority",
     "congestion_log_days": "int", "safety_adaptive": "bool", "safety_max_gb": "gb",
+    "on_congestion": "ladder", "substitute_after": "duration", "breaker_threshold": "int",
+    "breaker_window": "duration", "breaker_cooldown": "duration",
 }
+
+LADDER_STEPS = ("substitute", "cpu", "refuse")
+
+
+def parse_ladder(value) -> list[str]:
+    """Steps from a list or "substitute,cpu,refuse"; "refuse" always ends it."""
+    items = value if isinstance(value, (list, tuple)) else str(value).replace(";", ",").split(",")
+    steps = []
+    for item in items:
+        step = str(item).strip().lower()
+        if not step:
+            continue
+        if step not in LADDER_STEPS:
+            raise ValueError(f"unknown congestion step {step!r}; use: {', '.join(LADDER_STEPS)}")
+        if step not in steps:
+            steps.append(step)
+    steps = [s for s in steps if s != "refuse"]
+    return [*steps, "refuse"]
 
 
 @dataclass
@@ -299,6 +333,7 @@ class Settings:
             draft=own.draft if own.draft is not None else base.draft,
             pin=bool(own.pin if own.pin is not None else base.pin),
             priority=own.priority or base.priority,
+            on_congestion=own.on_congestion or base.on_congestion,
         )
 
     def apply(self, other: "Settings") -> list[str]:
@@ -328,6 +363,7 @@ def _model_settings(raw: dict | None) -> ModelSettings:
         draft=bool(raw["draft"]) if raw.get("draft") is not None else None,
         pin=bool(raw["pin"]) if raw.get("pin") is not None else None,
         priority=check_priority(raw["priority"]) if raw.get("priority") else None,
+        on_congestion=parse_ladder(raw["on_congestion"]) if raw.get("on_congestion") else None,
     )
 
 
@@ -345,13 +381,15 @@ def parse_bool(value) -> bool:
 def _scheduler_settings(raw: dict | None) -> SchedulerSettings:
     raw = raw or {}
     s = SchedulerSettings()
-    for key in ("min_residency", "cooldown", "load_wait"):
+    for key in ("min_residency", "cooldown", "load_wait", "substitute_after", "breaker_window", "breaker_cooldown"):
         if raw.get(key) is not None:
             setattr(s, key, parse_keep_alive(raw[key], getattr(s, key)))
     for key in ("parking", "move_to_fit", "affinity", "safety_adaptive"):
         if raw.get(key) is not None:
             setattr(s, key, parse_bool(raw[key]))
-    for key in ("park_min_tokens", "congestion_log_days"):
+    if raw.get("on_congestion") is not None:
+        s.on_congestion = parse_ladder(raw["on_congestion"])
+    for key in ("park_min_tokens", "congestion_log_days", "breaker_threshold"):
         if raw.get(key) is not None:
             setattr(s, key, int(raw[key]))
     for key in ("park_ram", "page_cache", "ram_reserve", "safety_max"):

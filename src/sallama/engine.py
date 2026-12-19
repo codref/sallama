@@ -34,6 +34,17 @@ class OutOfMemory(EngineError):
     """The model did not fit in the memory left on its device(s)."""
 
 
+class ModelUnavailable(OutOfMemory):
+    """The model cannot be loaded now (M6): it failed to fit, or its circuit
+    breaker is open. HTTP 503 with Retry-After and code model_unavailable."""
+
+    def __init__(self, message: str, *, retry_after: float = 30.0, reason: str = ""):
+        super().__init__(message)
+        self.retry_after = max(1, int(retry_after + 0.999))
+        self.reason = reason
+        self.congestion_recorded = True
+
+
 _OOM_MARKERS = ("out of memory", "unable to allocate", "failed to allocate", "failed to fit")
 
 

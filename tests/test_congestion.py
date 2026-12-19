@@ -13,7 +13,7 @@ from sallama.admin import create_admin_app
 from sallama.api import create_app
 from sallama.config import ModelSettings, Settings
 from sallama.congestion import CongestionLog, Event, recommend
-from sallama.engine import OutOfMemory, load_error
+from sallama.engine import ModelUnavailable, OutOfMemory, load_error
 from sallama.manager import SAFETY, ModelManager
 from sallama.scheduler import devices_of
 
@@ -406,3 +406,240 @@ def test_phase2_knobs_and_metrics(box):
         text = api.get("/metrics").text
     assert f'sallama_safety_margin_bytes{{gpu="0"}} {SAFETY}' in text
     assert "sallama_speech_work_reserved_bytes" in text
+
+
+# ── phase 3: circuit breaker, ladder, 503 ────────────────────────────────────
+
+def _pin_big(settings):
+    settings.models["big:30b"] = ModelSettings(pin=True)  # 14 GB on GPU0, never evicted
+
+
+def _fail_small(manager, n, priority="batch"):
+    """n requests for small:1b, each failing to load next to the pinned model."""
+    async def go():
+        if "big:30b" not in manager._loaded:
+            await manager.load("big:30b")
+        out = []
+        for _ in range(n):
+            try:
+                async with manager.use("small:1b", priority=priority):
+                    out.append("ok")
+            except ModelUnavailable as exc:
+                out.append(exc.reason)
+        return out
+
+    return go
+
+
+def attempts(host, name="small:1b"):
+    return sum(1 for e in host.engines if e.spec.name == name)
+
+
+def test_breaker_opens_after_failed_loads_and_refuses(box):
+    settings, manager, host = box
+    _pin_big(settings)
+    out = run(manager, _fail_small(manager, 5))
+    assert out == ["oom_failed"] * 3 + ["breaker_open"] * 2
+    assert attempts(host) == 3  # refused requests touch no memory
+    b = manager.breakers["small:1b"]
+    assert b.state == "open" and b.trips == 1 and len(b.failures) == 3  # refusals not counted
+    assert 55 < b.until - time.time() <= 60
+    assert reasons(manager).count("refused") == 2
+    assert [e.detail.split(" (")[0] for e in manager.congestion.recent if e.reason == "breaker"] == ["open for 60 s"]
+
+
+def test_breaker_off_with_threshold_zero(box):
+    settings, manager, host = box
+    _pin_big(settings)
+    settings.scheduler.breaker_threshold = 0
+    assert run(manager, _fail_small(manager, 4)) == ["oom_failed"] * 4
+    assert manager.breakers == {}
+
+
+def test_higher_class_goes_through_an_open_breaker_as_a_probe(box):
+    settings, manager, host = box
+    _pin_big(settings)
+
+    async def go():
+        await _fail_small(manager, 3, "batch")()
+        return await _fail_small(manager, 1, "helper")()
+
+    assert run(manager, go) == ["oom_failed"]  # helper outranks the batch failures: tried, failed
+    b = manager.breakers["small:1b"]
+    assert b.trips == 2 and b.top == "helper"  # opened again, twice as long
+    assert 115 < b.until - time.time() <= 120
+    assert attempts(host) == 4
+
+
+def test_half_open_probe_closes_on_success_and_reopens_on_failure(box):
+    settings, manager, host = box
+    _pin_big(settings)
+
+    async def go():
+        await _fail_small(manager, 3)()
+        b = manager.breakers["small:1b"]
+        b.until = time.time() - 1  # cool-down over: half-open
+        assert b.as_dict(time.time())["state"] == "half_open"
+        b.probing = True  # a probe already running: others are refused
+        assert await _fail_small(manager, 1)() == ["breaker_open"]
+        b.probing = False
+        assert await _fail_small(manager, 1)() == ["oom_failed"]  # the probe fails
+        assert b.trips == 2 and not b.probing and 115 < b.until - time.time() <= 120
+        b.until = time.time() - 1
+        settings.models["big:30b"] = ModelSettings(pin=False)
+        await manager.unload("big:30b")
+        return await _fail_small(manager, 1)()  # the probe loads: closed
+
+    assert run(manager, go) == ["ok"]
+    assert manager.breakers == {}
+    details = [e.detail for e in manager.congestion.recent if e.reason == "breaker"]
+    assert details[-1] == "closed after 2 trip(s)" and details.count("half-open: probing") == 2
+
+
+def test_normal_evictions_never_trip_the_breaker(box):
+    settings, manager, host = box
+
+    async def go():
+        for name in ("a:7b", "b:7b") * 4:
+            await manager.load(name)
+
+    run(manager, go)
+    assert manager.breakers == {} and "thrash" in reasons(manager)
+
+
+def test_operator_load_and_reset_close_the_breaker(box):
+    settings, manager, host = box
+    _pin_big(settings)
+    run(manager, _fail_small(manager, 3))
+    assert manager.reset_breaker("small:1b") == ["small:1b"] and manager.breakers == {}
+    run(manager, _fail_small(manager, 3))
+    settings.models["big:30b"] = ModelSettings(pin=False)
+    run(manager, lambda: manager.load("small:1b", force=True))  # past the open breaker
+    assert manager.breakers == {}
+
+
+# ── ladder: step down early instead of waiting ───────────────────────────────
+
+def _register(manager, result, calls):
+    async def step(model, priority, placement, reason):
+        calls.append((model.name.display, reason))
+        return result
+
+    manager.fallbacks["substitute"] = step
+
+
+def test_steps_down_at_once_when_a_pinned_model_is_in_the_way(box):
+    settings, manager, host = box
+    _pin_big(settings)
+    calls = []
+    _register(manager, ("big:30b", None), calls)
+
+    async def go():
+        await manager.load("big:30b")
+        async with manager.use("small:1b") as lease:
+            return lease.loaded.key, lease.routed_from
+
+    assert run(manager, go) == ("big:30b", "small:1b")
+    assert calls == [("small:1b", "no_room")]
+    assert attempts(host) == 0  # never tried to load small:1b
+    assert only(manager, "no_room").detail == "stepping down the ladder"
+
+
+def test_busy_model_in_the_way_waits_only_substitute_after(box):
+    settings, manager, host = box
+    settings.scheduler.substitute_after, settings.scheduler.load_wait = 0.3, 30
+    calls = []
+    _register(manager, ("a:7b", None), calls)
+
+    async def go():
+        await manager.load("a:7b")
+        async with manager.use("a:7b"):  # busy
+            started = time.monotonic()
+            async with manager.use("b:7b") as lease:
+                return lease.loaded.key, time.monotonic() - started
+
+    key, waited = run(manager, go)
+    assert key == "a:7b" and 0.3 <= waited < 2  # not load_wait (30 s)
+    assert calls == [("b:7b", "load_wait")]
+    assert "load_wait_timeout" not in reasons(manager) and manager.breakers == {}
+
+
+def test_no_step_applies_full_try_then_503(box):
+    settings, manager, host = box
+    settings.scheduler.substitute_after, settings.scheduler.load_wait = 0.2, 0.6
+    calls = []
+    _register(manager, None, calls)
+
+    async def go():
+        await manager.load("a:7b")
+        async with manager.use("a:7b"):
+            async with manager.use("b:7b"):
+                pass
+
+    with pytest.raises(ModelUnavailable) as info:
+        run(manager, go)
+    assert info.value.reason == "load_wait_timeout" and info.value.retry_after >= 1
+    assert calls == [("b:7b", "load_wait")]
+
+
+def test_failed_load_is_not_tried_twice(box):
+    settings, manager, host = box
+    _pin_big(settings)
+    _register(manager, None, [])
+    assert run(manager, _fail_small(manager, 1)) == ["oom_failed"]
+    assert attempts(host) == 1  # early step-down found nothing, one full try, then 503
+
+
+def test_model_ladder_without_steps_behaves_as_before(box):
+    settings, manager, host = box
+    _pin_big(settings)
+    calls = []
+    _register(manager, ("big:30b", None), calls)
+    settings.models["small:1b"] = ModelSettings(on_congestion=["refuse"])
+    assert run(manager, _fail_small(manager, 1)) == ["oom_failed"]
+    assert calls == []
+
+
+# ── HTTP and knobs ───────────────────────────────────────────────────────────
+
+def test_open_breaker_is_503_with_retry_after(box):
+    settings, manager, host = box
+    b = manager.breaker("small:1b")
+    b.state, b.until, b.top, b.trips = "open", time.time() + 42, "speech", 1
+    msg = [{"role": "user", "content": "hi"}]
+    with TestClient(create_app(settings, manager.store, manager)) as api:
+        r = api.post("/api/chat", json={"model": "small:1b", "messages": msg, "stream": False})
+        assert r.status_code == 503 and r.headers["Retry-After"] in ("41", "42")
+        assert r.json()["code"] == "model_unavailable" and "breaker open" in r.json()["error"]
+        r = api.post("/v1/chat/completions", json={"model": "small:1b", "messages": msg})
+        assert r.status_code == 503 and r.json()["error"]["code"] == "model_unavailable"
+        assert r.json()["error"]["type"] == "server_error"
+        text = api.get("/metrics").text
+    assert 'sallama_breaker_state{model="small:1b",state="open"} 1' in text
+
+
+def test_ladder_knobs(box):
+    from sallama.config import parse_ladder
+
+    settings, manager, host = box
+    assert parse_ladder("cpu") == ["cpu", "refuse"]
+    assert parse_ladder(["refuse", "substitute", "substitute"]) == ["substitute", "refuse"]
+    with pytest.raises(ValueError):
+        parse_ladder("pray")
+    settings.config_path = settings.home / "config.yaml"
+    admin = TestClient(create_admin_app(settings, manager.store, manager))
+    r = admin.post("/admin/scheduler/set", json={"key": "on_congestion", "value": "cpu"})
+    assert r.status_code == 200 and r.json()["knobs"]["on_congestion"] == "cpu,refuse"
+    assert settings.scheduler.on_congestion == ["cpu", "refuse"]
+    assert admin.post("/admin/scheduler/set", json={"key": "on_congestion", "value": "pray"}).status_code == 400
+    for key, value, want in (("substitute_after", "2s", 2), ("breaker_threshold", "5", 5),
+                             ("breaker_window", "5m", 300), ("breaker_cooldown", "2m", 120)):
+        assert admin.post("/admin/scheduler/set", json={"key": key, "value": value}).json()["knobs"][key] == want
+    r = admin.post("/admin/set", json={"model": "small:1b", "key": "on_congestion", "value": "refuse"})
+    assert r.status_code == 200, r.text
+    assert manager.ladder(manager.store.get("small:1b")) == ["refuse"]
+    assert manager.ladder(manager.store.get("a:7b")) == ["cpu", "refuse"]
+    manager.breaker("a:7b").state = "open"
+    data = admin.get("/admin/congestion").json()
+    assert data["breakers"][0]["model"] == "a:7b" and data["ladder_steps"] == ["refuse"]
+    assert admin.post("/admin/congestion/reset", json={}).json()["closed"] == ["a:7b"]

@@ -27,6 +27,16 @@ Reasons:
 - ``cpu_fallback``: a speech request ran on the CPU for lack of GPU memory.
 - ``estimate``: not congestion: what a load was estimated to need and what
   it measured, per GPU. Their difference says whether estimates are wrong.
+- ``refused``: a request got 503 because the model's circuit breaker was
+  open (never counted as a failure, so client retries do not keep it open).
+- ``breaker``: the breaker opened, closed, or went half-open (``detail``).
+- ``substituted``, ``demoted_cpu``: ladder steps taken instead of loading.
+
+``Breaker``: per model instance, failed loads (``FAILURES``) within a window
+open it; while open no memory is touched and requests are refused, except
+ones of a higher class than every failure that opened it (they go through as
+probes). After the cool-down the first request is a half-open probe:
+success closes it, failure opens it again for twice as long.
 
 Events go to memory (recent ones) and to a JSONL file per day in
 ``home/congestion/``, kept ``congestion_log_days`` days and at most
@@ -46,7 +56,8 @@ from pathlib import Path
 log = logging.getLogger(__name__)
 
 REASONS = ("no_room", "oom_retry", "oom_failed", "load_wait_timeout", "work_oom", "partial_offload",
-           "thrash", "evicted_for", "cpu_fallback", "estimate")
+           "thrash", "evicted_for", "cpu_fallback", "estimate", "refused", "breaker", "substituted",
+           "demoted_cpu")
 # Failures: what a circuit breaker will count (phase 3).
 FAILURES = ("oom_failed", "load_wait_timeout")
 RECENT = 2000
@@ -217,6 +228,30 @@ class CongestionLog:
         }
 
 
+BREAKER_MAX_COOLDOWN = 3600.0
+
+
+@dataclass
+class Breaker:
+    key: str
+    state: str = "closed"  # closed, open, half_open
+    failures: deque = field(default_factory=deque)  # (at, priority) of failed loads in the window
+    opened_at: float = 0.0
+    until: float = 0.0
+    trips: int = 0  # times opened since it last closed
+    top: str = "batch"  # highest class among the failures that opened it
+    probing: bool = False
+    reason: str = ""  # last failure
+
+    def as_dict(self, now: float) -> dict:
+        return {"model": self.key, "state": self.current(now), "trips": self.trips, "top": self.top,
+                "failures": len(self.failures), "retry_after": max(0.0, round(self.until - now, 1))
+                if self.state == "open" else 0.0, "opened_at": self.opened_at or None, "reason": self.reason}
+
+    def current(self, now: float) -> str:
+        return "half_open" if self.state == "open" and now >= self.until else self.state
+
+
 def _gb(b: float) -> str:
     return f"{b / GB:.1f} GB"
 
@@ -272,6 +307,15 @@ def recommend(events: list[Event]) -> list[dict]:
             text += f" {failures} load(s) failed: consider device cpu for it, a smaller ctx_size, or pinning " \
                     f"what it competes with elsewhere."
         out.append({"model": model, "kind": "oom", "count": len(evs), "text": text})
+
+    refused: dict[str, int] = defaultdict(int)
+    for e in by["refused"]:
+        refused[e.model] += 1
+    for model, n in sorted(refused.items(), key=lambda kv: -kv[1]):
+        out.append({"model": model, "kind": "refused", "count": n,
+                    "text": f"{model} refused {n} request(s) while its circuit breaker was open: it keeps "
+                            f"failing to load. Give it a device of its own, a smaller ctx_size, or move the "
+                            f"clients that ask for it to a model that fits."})
 
     work: dict[str, int] = defaultdict(int)
     for e in by["work_oom"]:

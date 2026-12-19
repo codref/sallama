@@ -20,7 +20,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 
 from . import __version__, audio, chat, gguf, metrics, sessions, speech
 from .config import Settings, load_settings
-from .engine import EngineError, InputTooLong, UpstreamError
+from .engine import EngineError, InputTooLong, ModelUnavailable, OutOfMemory, UpstreamError
 from .gpu import ram_status, vram_by_pid
 from .manager import ModelManager
 from .names import ModelName
@@ -387,6 +387,20 @@ def create_app(
         if request.url.path.startswith("/v1/"):
             return openai_error(status, exc.message)
         return ollama_error(status, exc.message)
+
+    @app.exception_handler(OutOfMemory)
+    async def _out_of_memory(request: Request, exc: OutOfMemory):
+        """Lack of memory is 503, not 500 (M6): with Retry-After and code
+        model_unavailable when the model cannot be loaded now."""
+        headers, code = {}, None
+        if isinstance(exc, ModelUnavailable):
+            headers["Retry-After"] = str(exc.retry_after)
+            code = "model_unavailable"
+        if request.url.path.startswith("/v1/"):
+            body = {"error": {"message": str(exc), "type": "server_error", "code": code}}
+        else:
+            body = {"error": str(exc), **({"code": code} if code else {})}
+        return JSONResponse(body, status_code=503, headers=headers)
 
     @app.exception_handler(EngineError)
     async def _engine_error(request: Request, exc: EngineError):

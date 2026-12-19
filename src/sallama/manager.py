@@ -41,9 +41,9 @@ from pathlib import Path
 
 from . import gguf, speech
 from .config import Settings, parse_keep_alive  # noqa: F401 (re-exported)
-from .congestion import CongestionLog
+from .congestion import BREAKER_MAX_COOLDOWN, FAILURES, Breaker, CongestionLog
 from .cooldown import Parking, resident_fraction, warm
-from .engine import LlamaServer, ModelSpec, OutOfMemory
+from .engine import LlamaServer, ModelSpec, ModelUnavailable, OutOfMemory
 from .gpu import gpu_status, ram_status
 from .scheduler import (
     PriorityGate, Resident, choose_victims, classify, current_request, devices_of, estimate_vram,
@@ -64,6 +64,20 @@ DISK_BYTES_S = 2.5e9  # reading weights that left the page cache
 SPILL_SHARE = 0.8  # of a card, for a model that spills to RAM anyway
 WORK_SAMPLES = 20  # speech: recent (seconds, bytes) kept per model
 WORK_MARGIN = 1.25  # speech: on top of the largest measured bytes per second
+
+
+PROBE_WAIT = 10.0  # seconds a half-open probe waits for busy models (at most load_wait)
+
+
+class NoRoom(OutOfMemory):
+    """Internal (M6): the model cannot be loaded now and the ladder has steps
+    to try before refusing. ``failed``: a load was tried and failed (already
+    counted by the breaker), so it is not tried again."""
+
+    def __init__(self, message: str, *, reason: str, failed: bool = False):
+        super().__init__(message)
+        self.reason, self.failed = reason, failed
+        self.congestion_recorded = True
 
 
 def instance_key(name: str, placement: str | None) -> str:
@@ -155,6 +169,7 @@ class Lease:
         self.slot: int | None = None
         self.restored = 0  # tokens of this conversation restored from its parked cache
         self.tokens = -1
+        self.routed_from: str | None = None  # the model asked for, when a ladder step served it elsewhere
 
     def body(self, body: dict) -> dict:
         """The request body for the engine: pinned to the slot, if any."""
@@ -205,6 +220,11 @@ class ModelManager:
         self.congestion = CongestionLog(settings.home / "congestion", settings.scheduler.congestion_log_days)
         self._decision: dict[str, dict] = {}
         self._evicted_for: dict[str, tuple[str, float]] = {}
+        self.breakers: dict[str, Breaker] = {}
+        # Ladder steps other than "refuse", by name (phases 4 and 5 add
+        # "substitute" and "cpu"): async (model, priority, placement, reason)
+        # -> (model name, placement) to serve the request instead, or None.
+        self.fallbacks: dict[str, Callable] = {}
 
     def _default_engine(self, spec: ModelSpec):
         if spec.kind in speech.FAMILIES:
@@ -566,8 +586,11 @@ class ModelManager:
             spec = replace(spec, name=instance_key(spec.name, placement), device=placement)
         return spec
 
-    async def _ensure_loaded(self, model: Model, priority: str, placement: str | None = None) -> Loaded:
-        """Caller holds the instance's lock."""
+    async def _ensure_loaded(self, model: Model, priority: str, placement: str | None = None, *,
+                             fallbacks: bool = False) -> Loaded:
+        """Caller holds the instance's lock. ``fallbacks``: the caller can step
+        down the ladder, so give up early (``NoRoom``) instead of waiting
+        ``load_wait`` when the model does not fit."""
         key = instance_key(model.name.display, placement)
         loaded = self._loaded.get(key)
         if loaded is not None and loaded.engine.alive:
@@ -576,16 +599,31 @@ class ModelManager:
             del self._loaded[key]
             self.stats.unload(key, "engine exited")
         spec = self.instance_spec(model, placement)
+        probe = self._breaker_gate(key, priority)
+        steps = fallbacks and bool(self.steps_before_refuse(model))
+        sch = self.settings.scheduler
+        wait = min(sch.load_wait, PROBE_WAIT) if probe else sch.substitute_after if steps else sch.load_wait
         self.loading.add(key)
         try:
             await self._load_gate.acquire(priority)
             try:
-                spec, auto = await self._make_room(model, spec, priority, fixed=placement is not None)
-                engine = await self._start(spec, priority)
+                spec, auto = await self._make_room(model, spec, priority, fixed=placement is not None,
+                                                   early=steps)
+                engine = await self._start(spec, priority, wait=wait, fallbacks=steps)
             finally:
                 self._load_gate.release()
+        except NoRoom:
+            raise
+        except OutOfMemory as exc:
+            self._breaker_failure(key, priority, getattr(exc, "congestion_reason", "oom_failed"), str(exc))
+            if steps:
+                raise NoRoom(str(exc), reason=getattr(exc, "congestion_reason", "oom_failed"), failed=True) from exc
+            raise self._unavailable(key, str(exc), getattr(exc, "congestion_reason", "oom_failed")) from exc
         finally:
             self.loading.discard(key)
+            if probe:
+                self._breaker_probe_done(key)
+        self._breaker_success(key)
         self.stats.load(key, engine.load_seconds)
         self._check_offload(key, engine, spec, model)
         restored, owners = 0, {}
@@ -742,8 +780,11 @@ class ModelManager:
         return free, reserved
 
     async def _make_room(self, model: Model, spec: ModelSpec, priority: str,
-                         fixed: bool = False) -> tuple[ModelSpec, bool]:
-        """Pick a placement and unload what is in its way (by estimate)."""
+                         fixed: bool = False, early: bool = False) -> tuple[ModelSpec, bool]:
+        """Pick a placement and unload what is in its way (by estimate).
+        ``early``: when it does not fit and nothing in the way will free up
+        (pinned, or nothing left to unload), raise ``NoRoom`` at once, before
+        unloading anything, so the caller steps down the ladder."""
         key = spec.name
         self._decision[key] = {"device": spec.device or "", "at": time.time()}
         if (spec.device or "").lower() == "cpu":
@@ -772,6 +813,11 @@ class ModelManager:
         option, auto, choice, need = first
         self._decision[key] = {"device": option.device or "", "need": need, "free": free, "other": other,
                                "reserved": reserved, "totals": totals, "blocked": list(choice.blocked), "at": now}
+        if early and not choice.enough and not self._freeing_soon(choice.blocked):
+            log.info("%s does not fit by estimate and nothing in its way will free up; stepping down", key)
+            self.congestion_event(key, "no_room", victims=[], **self._decided(key),
+                                  detail="stepping down the ladder")
+            raise NoRoom(f"{key} does not fit and nothing in its way will free up", reason="no_room")
         for victim in choice.victims:
             log.info("unloading %s to make room for %s (%s)", victim, key, priority)
             await self._evict_for(victim, key)
@@ -781,12 +827,122 @@ class ModelManager:
             self.congestion_event(key, "no_room", victims=list(choice.victims), **self._decided(key))
         return option, auto
 
+    def _freeing_soon(self, names: list[str]) -> bool:
+        """Some of these loaded models will become evictable (busy or too new, not pinned)."""
+        for name in names:
+            item = self._loaded.get(name)
+            if item is not None and not self.is_pinned(item):
+                return True
+        return False
+
+    # ── circuit breaker and ladder (M6 phase 3) ──────────────────────────
+    def ladder(self, model: Model) -> list[str]:
+        try:
+            steps = self.model_settings(model).on_congestion
+        except Exception:
+            steps = None
+        return list(steps or self.settings.scheduler.on_congestion)
+
+    def steps_before_refuse(self, model: Model) -> list[str]:
+        """The model's ladder steps this server can take, before refusing."""
+        steps = self.ladder(model)
+        return [s for s in steps[:steps.index("refuse")] if s in self.fallbacks]
+
+    def breaker(self, key: str) -> Breaker:
+        if key not in self.breakers:
+            self.breakers[key] = Breaker(key)
+        return self.breakers[key]
+
+    def _retry_after(self, key: str) -> float:
+        b = self.breakers.get(key)
+        now = time.time()
+        if b is not None and b.state == "open":
+            return max(1.0, b.until - now) if now < b.until else min(self.settings.scheduler.load_wait, PROBE_WAIT)
+        return min(30.0, max(1.0, self.settings.scheduler.breaker_cooldown))
+
+    def _unavailable(self, key: str, message: str, reason: str) -> ModelUnavailable:
+        return ModelUnavailable(f"{key} cannot be loaded now: {message}", retry_after=self._retry_after(key),
+                                reason=reason)
+
+    def _breaker_gate(self, key: str, priority: str) -> bool:
+        """Before loading ``key``: True if this load is a probe of an open
+        breaker; raises ``ModelUnavailable`` if the breaker refuses it."""
+        b = self.breakers.get(key)
+        if b is None or b.state == "closed":
+            return False
+        now = time.time()
+        if now < b.until:
+            if rank(priority) < rank(b.top):  # outranks every failure that opened it
+                return True
+            self._refuse(key, b, priority, f"breaker open for {b.until - now:.0f} s more")
+        if b.probing:
+            self._refuse(key, b, priority, "a probe load is under way")
+        b.probing = True
+        self.congestion_event(key, "breaker", detail="half-open: probing")
+        return True
+
+    def _refuse(self, key: str, b: Breaker, priority: str, why: str):
+        self.congestion_event(key, "refused", detail=f"{why} (last failure: {b.reason[:200]})")
+        raise ModelUnavailable(f"{key} is unavailable: {why}. Its loads keep running out of GPU memory; "
+                               f"retry later.", retry_after=self._retry_after(key), reason="breaker_open")
+
+    def _breaker_probe_done(self, key: str) -> None:
+        b = self.breakers.get(key)
+        if b is not None:
+            b.probing = False
+
+    def _breaker_success(self, key: str) -> None:
+        b = self.breakers.get(key)
+        if b is None:
+            return
+        if b.state != "closed":
+            self.congestion_event(key, "breaker", detail=f"closed after {b.trips} trip(s)")
+        self.breakers.pop(key, None)
+
+    def _breaker_failure(self, key: str, priority: str, reason: str, message: str) -> None:
+        sch = self.settings.scheduler
+        if reason not in FAILURES or sch.breaker_threshold <= 0:
+            return
+        b = self.breaker(key)
+        now = time.time()
+        b.failures.append((now, priority))
+        while b.failures and now - b.failures[0][0] > sch.breaker_window:
+            b.failures.popleft()
+        b.reason = f"{reason}: {message[:200]}"
+        if b.state == "open" or len(b.failures) >= sch.breaker_threshold:
+            b.trips = b.trips + 1 if b.state == "open" else 1
+            b.state, b.opened_at = "open", now
+            b.until = now + min(BREAKER_MAX_COOLDOWN, max(1.0, sch.breaker_cooldown) * 2 ** (b.trips - 1))
+            b.top = min((p for _, p in b.failures), key=rank, default=priority)
+            self.congestion_event(key, "breaker", detail=f"open for {b.until - now:.0f} s "
+                                  f"(trip {b.trips}, {len(b.failures)} failed loads; {reason})")
+
+    def reset_breaker(self, key: str | None = None) -> list[str]:
+        """Close one breaker (by instance key or model name), or all."""
+        keys = [k for k in self.breakers if key is None or k == key or split_key(k)[0] == key]
+        for k in keys:
+            self.breakers.pop(k, None)
+            self.congestion.add(k, "breaker", detail="closed by hand")
+        return keys
+
+    async def _step_down(self, model: Model, priority: str, placement: str | None,
+                         exc: NoRoom) -> tuple[str, str | None] | None:
+        for step in self.steps_before_refuse(model):
+            try:
+                alt = await self.fallbacks[step](model, priority, placement, exc.reason)
+            except Exception as err:
+                log.warning("congestion step %s for %s failed: %s", step, model.name.display, err)
+                continue
+            if alt:
+                return alt
+        return None
+
     async def _free_now(self) -> dict[int, int]:
         gpus = await asyncio.to_thread(self._gpu_reader)
         return {g["index"]: g["total"] - g["used"] for g in gpus}
 
-    async def _start(self, spec: ModelSpec, priority: str):
-        deadline = time.monotonic() + self.settings.scheduler.load_wait
+    async def _start(self, spec: ModelSpec, priority: str, *, wait: float | None = None, fallbacks: bool = False):
+        deadline = time.monotonic() + (self.settings.scheduler.load_wait if wait is None else wait)
         if spec.slot_dir is not None:
             spec.slot_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         waited = 0
@@ -807,6 +963,9 @@ class ModelManager:
                                           **self._decided(key), detail=str(exc)[:300])
                     continue
                 waitable = self._waitable(spec)
+                if waitable and fallbacks and time.monotonic() >= deadline:
+                    log.info("%s did not fit within %.0f s; stepping down", key, wait or 0)
+                    raise NoRoom(str(exc), reason="load_wait") from exc
                 if time.monotonic() < deadline and waitable:
                     if not waited:
                         log.info("%s did not fit; waiting for busy models to finish", key)
@@ -820,6 +979,7 @@ class ModelManager:
                 self.congestion_event(key, reason, free_at_failure=free_now, **self._decided(key),
                                       detail=str(exc)[:300])
                 exc.congestion_recorded = True
+                exc.congestion_reason = reason
                 raise
             except Exception as exc:
                 self.stats.load(spec.name, time.monotonic() - started, ok=False, error=str(exc)[:300])
@@ -846,7 +1006,8 @@ class ModelManager:
 
     @contextlib.asynccontextmanager
     async def use(self, raw_name: str, keep_alive=None, priority: str | None = None,
-                  session: Session | None = None, placement: str | None = None) -> AsyncIterator[Lease]:
+                  session: Session | None = None, placement: str | None = None,
+                  _fallback: bool = False) -> AsyncIterator[Lease]:
         """Yield a loaded model once a slot is free; load it first if needed.
 
         ``keep_alive`` from the request wins; otherwise the model's setting.
@@ -876,17 +1037,36 @@ class ModelManager:
         ticket = (since, priority)
         self._pending[key].append(ticket)
         gate = self.gate(key)
+        alt = None
         try:
-            async with self._locks[key]:
-                loaded = await self._ensure_loaded(model, priority, placement)
-                loaded.waiting += 1
-                loaded.keep_alive = ka
             try:
-                await gate.acquire(priority)
-            finally:
-                loaded.waiting -= 1
+                async with self._locks[key]:
+                    loaded = await self._ensure_loaded(model, priority, placement, fallbacks=not _fallback)
+                    loaded.waiting += 1
+                    loaded.keep_alive = ka
+            except NoRoom as exc:
+                alt = await self._step_down(model, priority, placement, exc)
+                if alt is None and exc.failed:
+                    raise self._unavailable(key, str(exc), exc.reason) from exc
+                if alt is None:  # no step applied: try the load in full, then refuse
+                    async with self._locks[key]:
+                        loaded = await self._ensure_loaded(model, priority, placement)
+                        loaded.waiting += 1
+                        loaded.keep_alive = ka
+            if alt is None:
+                try:
+                    await gate.acquire(priority)
+                finally:
+                    loaded.waiting -= 1
         finally:
             self._pending[key].remove(ticket)
+        if alt is not None:
+            # Served by another model or placement (a ladder step): no slot of
+            # this conversation is claimed there, its cache stays with its model.
+            async with self.use(alt[0], keep_alive, priority, placement=alt[1], _fallback=True) as lease:
+                lease.routed_from = key
+                yield lease
+            return
         loaded.inflight += 1
         wait_s = time.time() - since
         if info is not None:
@@ -1016,12 +1196,15 @@ class ModelManager:
         device = default.spec.device if default is not None else self.spec(model).device
         return None if (device or "").lower() == placement.lower() else placement
 
-    async def load(self, raw_name: str, priority: str = "interactive") -> Loaded:
+    async def load(self, raw_name: str, priority: str = "interactive", force: bool = False) -> Loaded:
         """Load without a request (admin, pins): stays for the model's keep_alive.
-        ``raw_name`` may be an instance key (``stt/x@cpu``)."""
+        ``raw_name`` may be an instance key (``stt/x@cpu``). ``force`` (an
+        operator's load) closes the instance's circuit breaker first."""
         name, placement = split_key(raw_name)
         model = self.store.get(name)
         placement = self._instance_placement(model, placement)
+        if force:
+            self.reset_breaker(instance_key(model.name.display, placement))
         async with self._locks[instance_key(model.name.display, placement)]:
             loaded = await self._ensure_loaded(model, priority, placement)
             loaded.keep_alive = self.default_keep_alive(model)

@@ -120,6 +120,9 @@ def create_admin_app(settings: Settings, store: Store, manager: ModelManager) ->
             "affinity": sch.affinity, "park_min_tokens": sch.park_min_tokens,
             "congestion_log_days": sch.congestion_log_days, "safety_adaptive": sch.safety_adaptive,
             "safety_max_gb": sch.safety_max_bytes / 1e9,
+            "on_congestion": ",".join(sch.on_congestion), "substitute_after": sch.substitute_after,
+            "breaker_threshold": sch.breaker_threshold, "breaker_window": sch.breaker_window,
+            "breaker_cooldown": sch.breaker_cooldown,
             "default_priority": settings.default_priority,
         }
 
@@ -281,9 +284,17 @@ def create_admin_app(settings: Settings, store: Store, manager: ModelManager) ->
         gpus = await asyncio.to_thread(manager._gpu_reader)
         return {**data, "window": since,
                 "safety": {g["index"]: manager.safety(g["index"]) for g in gpus},
+                "breakers": [b.as_dict(time.time()) for b in manager.breakers.values()],
+                "ladder_steps": ["refuse", *sorted(manager.fallbacks)],
                 "reserved": manager.outstanding_work(gpus),
                 "totals_since_start": [
             {"model": m, "reason": r, "count": n} for (m, r), n in sorted(manager.congestion.totals.items())]}
+
+    @app.post("/admin/congestion/reset")
+    async def congestion_reset(request: Request):
+        """Close circuit breakers: {"model": name} for one, {} for all."""
+        data = await body(request)
+        return {"closed": manager.reset_breaker(data.get("model") or None)}
 
     @app.get("/admin/logs")
     async def logs(model: str | None = None, lines: int = 200):
@@ -304,7 +315,7 @@ def create_admin_app(settings: Settings, store: Store, manager: ModelManager) ->
     @app.post("/admin/load")
     async def load(request: Request):
         name = model_name(await body(request))
-        item = await manager.load(name)
+        item = await manager.load(name, force=True)  # an operator's load: past an open breaker
         return {"model": name, "load_seconds": round(item.engine.load_seconds, 1)}
 
     @app.post("/admin/unload")

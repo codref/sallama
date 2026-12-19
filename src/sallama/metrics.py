@@ -117,6 +117,10 @@ def render(manager, gpus: list[dict], ram: dict) -> str:
         w.family("safety_margin_bytes", "gauge",
                  "GPU memory kept free beyond the estimate (adaptive: what recent estimates missed by).",
                  [({"gpu": g}, b) for g, b in sorted(manager.safety_margins(gpus).items())])
+        w.family("breaker_state", "gauge",
+                 "1 for each model instance whose circuit breaker is open or half-open (state label).",
+                 [({"model": b.key, "state": b.current(now)}, 1) for b in sorted(
+                     getattr(manager, "breakers", {}).values(), key=lambda b: b.key)])
         w.family("speech_work_reserved_bytes", "gauge",
                  "Working memory of running speech requests counted as taken but not used yet.",
                  [({"gpu": g}, b) for g, b in sorted(manager.outstanding_work(gpus).items())])

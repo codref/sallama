@@ -15,7 +15,7 @@ from pathlib import Path
 from ruamel.yaml import YAML
 from ruamel.yaml.scalarstring import DoubleQuotedScalarString
 
-from .config import SCHEDULER_KEYS, parse_bool, parse_keep_alive
+from .config import SCHEDULER_KEYS, parse_bool, parse_keep_alive, parse_ladder
 from .scheduler import Rule, check_priority
 
 # What can be set per model, and when it takes effect.
@@ -28,6 +28,7 @@ SETTABLE = {
     "draft": "next_load",
     "pin": "now",
     "priority": "now",
+    "on_congestion": "now",
 }
 
 _DEVICE = re.compile(r"^(CUDA\d+)(,CUDA\d+)*$")
@@ -69,6 +70,8 @@ def validate(key: str, value):
             raise ValueError(f"{key} must be on or off") from None
     if key == "priority":
         return check_priority(value)
+    if key == "on_congestion":
+        return ",".join(parse_ladder(value))
     if key == "extra_args":
         if isinstance(value, list):
             return [str(a) for a in value]
@@ -108,6 +111,8 @@ def validate_scheduler(key: str, value):
         return n
     if kind == "priority":
         return check_priority(value)
+    if kind == "ladder":
+        return ",".join(parse_ladder(value))
     raise AssertionError(kind)
 
 
