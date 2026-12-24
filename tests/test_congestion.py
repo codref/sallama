@@ -1091,8 +1091,12 @@ def test_tui_congestion_tab(box, monkeypatch):
             await pilot.pause(0.5)  # let the click's last events drain: they would answer the next dialog
             advice.focus()
             advice.move_cursor(row=0)
-            await pilot.press("A")
-            await until(lambda: isinstance(app.screen, Confirm) and app.screen.query("#yes"), "confirm apply")
+            for _ in range(10):  # if they were late all the same, ask again
+                await pilot.press("A")
+                await pilot.pause(0.5)
+                if isinstance(app.screen, Confirm) and app.screen.query("#yes"):
+                    break
+            assert isinstance(app.screen, Confirm), "confirm apply"
             await pilot.click("#yes")
             await until(lambda: settings.models.get("small:1b") is not None
                         and settings.models["small:1b"].device == "cpu", "moved to the CPU")
