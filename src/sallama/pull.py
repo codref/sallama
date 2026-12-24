@@ -40,8 +40,15 @@ async def pull(
     registry: str = "https://registry.ollama.ai",
     client: httpx.AsyncClient | None = None,
     speech_settings=None,
+    settings=None,
 ) -> AsyncIterator[dict]:
-    from . import speech
+    from . import modules, speech
+
+    if modules.catalog_entry(raw_name) is not None and settings is not None:
+        async for event in modules.pull(store, raw_name, home=settings.home,
+                                        accepted=settings.modules.accept_licenses, client=client):
+            yield event
+        return
 
     if speech.catalog_entry(raw_name) is not None:
         python = speech_settings.python if speech_settings else speech.default_python()

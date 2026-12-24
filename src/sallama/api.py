@@ -608,7 +608,8 @@ def create_app(
 
         async def events():
             try:
-                async for event in pull(store, name, registry=settings.registry, speech_settings=settings.speech):
+                async for event in pull(store, name, registry=settings.registry, speech_settings=settings.speech,
+                                        settings=settings):
                     yield json.dumps(event) + "\n"
             except Exception as exc:  # report in the stream, as Ollama does
                 yield json.dumps({"error": str(exc)}) + "\n"

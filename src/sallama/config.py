@@ -135,6 +135,15 @@ class SpeechSettings:
 
 
 @dataclass
+class ModulesSettings:
+    """Engine modules (M7, modules.py)."""
+
+    # Modules whose licence the owner accepted (neutrino: Fermion Community
+    # License); they neither install nor run otherwise.
+    accept_licenses: list[str] = field(default_factory=list)
+
+
+@dataclass
 class SplitSettings:
     """Parallel chunked transcription (M4b)."""
 
@@ -376,6 +385,7 @@ class Settings:
         default_factory=lambda: ModelSettings(device="CUDA1", keep_alive=600.0, priority="speech")
     )
     speech: SpeechSettings = field(default_factory=SpeechSettings)
+    modules: ModulesSettings = field(default_factory=ModulesSettings)
     models: dict[str, ModelSettings] = field(default_factory=dict)
     scheduler: SchedulerSettings = field(default_factory=SchedulerSettings)
     # Requests' class: header X-Sallama-Priority, else these rules, else the
@@ -427,7 +437,7 @@ class Settings:
         for name, value in self.cli_overrides.items():
             setattr(other, name, value)
         for name in ("keep_alive", "registry", "embedding_defaults", "completion_defaults", "speech_defaults",
-                     "speech", "models", "engine",
+                     "speech", "modules", "models", "engine",
                      "single_gpu_max_bytes", "big_model_device", "scheduler", "priority_rules",
                      "default_priority"):
             setattr(self, name, getattr(other, name))
@@ -566,6 +576,7 @@ def load_settings(path: str | Path | None = None) -> Settings:
             setattr(s.speech, key, bool(sp[key]))
     if sp.get("accept_licenses"):
         s.speech.accept_licenses = [str(x) for x in sp["accept_licenses"]]
+    s.modules.accept_licenses = [str(x) for x in (raw.get("modules") or {}).get("accept_licenses") or []]
     split = sp.get("split") or {}
     for key in ("min_seconds", "chunk_seconds"):
         if key in split:

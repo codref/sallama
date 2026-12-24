@@ -16,7 +16,7 @@ import sys
 import time
 import urllib.request
 
-from . import gguf, speech
+from . import gguf, modules, speech
 from .config import load_settings
 from .names import ModelName
 from .pull import PullError, pull
@@ -128,7 +128,8 @@ def cmd_pull(args, settings) -> int:
         if len(args.model) > 1:
             print(f"── {model}")
         open_line = None  # status of the progress line being redrawn
-        async for event in pull(store, model, registry=settings.registry, speech_settings=settings.speech):
+        async for event in pull(store, model, registry=settings.registry, speech_settings=settings.speech,
+                                settings=settings):
             status = event["status"]
             if event.get("total"):
                 pct = 100 * event.get("completed", 0) // event["total"]
@@ -555,6 +556,42 @@ def cmd_engine(args, settings) -> int:
     return 0
 
 
+def cmd_module(args, settings) -> int:
+    if args.action != "list" and not args.name:
+        print(f"error: module {args.action} NAME (known: {', '.join(modules.CATALOG)})", file=sys.stderr)
+        return 1
+    store = Store(settings.models_dir)
+    try:
+        if args.action == "install":
+            version = modules.install(settings.home, args.name, settings.modules.accept_licenses)
+            names = [n for n, m in modules.MODELS.items() if m["module"] == args.name]
+            print(f"installed {args.name} {version}; next: sallama pull {' '.join(names)}")
+            return 0
+        if args.action == "remove":
+            modules.remove(settings.home, store, args.name)
+            print(f"removed {args.name}")
+            return 0
+    except (RuntimeError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    for name, entry in modules.CATALOG.items():
+        have = modules.installed_version(settings.home, name)
+        state = "not installed" if have is None else have if have == entry["version"] else \
+            f"{have} ({entry['version']} available: sallama module install {name})"
+        print(f"{name:12} {state:16} {entry['about']}")
+        print(f"{'':12} licence: {entry['license']}"
+              + (" [accepted]" if modules.license_accepted(name, settings.modules.accept_licenses) else
+                 f" [not accepted: modules.accept_licenses in {settings_path(args)}]"))
+        for model, m in modules.MODELS.items():
+            if m["module"] == name:
+                print(f"{'':12} model {model}: {m['about']}, {_size(sum(f['size'] for f in m['files']))}")
+    return 0
+
+
+def settings_path(args) -> str:
+    return str(args.config or "the config file")
+
+
 def cmd_import(args, settings) -> int:
     import os
     import pwd
@@ -612,7 +649,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--port", type=int)
     p = sub.add_parser("pull", help="download models (Ollama registry, hf.co GGUF, speech catalog)",
                        description="Names: gemma4:26b (Ollama registry), hf.co/org/repo:quant (GGUF on "
-                                   "Hugging Face), or a speech model: " + ", ".join(speech.CATALOG) + ".")
+                                   "Hugging Face), or a speech model: " + ", ".join(speech.CATALOG) + "; or a module's model: " + ", ".join(modules.MODELS) + ".")
     p.add_argument("model", nargs="+")
     p = sub.add_parser("show", help="show a model: kind, context, capabilities, settings")
     p.add_argument("model")
@@ -682,6 +719,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("action", nargs="?", choices=["list", "install", "use"], default="list")
     p.add_argument("name", nargs="?", help="engine name (install: default ollama-<version>)")
     p.add_argument("--from", dest="source", default="/usr/local/lib/ollama", help="where to copy from")
+    p = sub.add_parser("module", help="other engines, for models llama-server cannot run: list, install, remove",
+                       description="Each module has its own environment under <home>/modules. Its licence must be "
+                                   "in modules.accept_licenses in the config.")
+    p.add_argument("action", nargs="?", choices=["list", "install", "remove"], default="list")
+    p.add_argument("name", nargs="?", help="module: " + ", ".join(modules.CATALOG))
     args = parser.parse_args(argv)
     settings = load_settings(args.config)
     handler = {
@@ -689,7 +731,7 @@ def main(argv: list[str] | None = None) -> int:
         "load": cmd_load, "unload": cmd_unload, "reload": cmd_reload, "set": cmd_set,
         "pin": cmd_pin, "unpin": cmd_pin, "priority": cmd_priority, "scheduler": cmd_scheduler,
         "congestion": cmd_congestion,
-        "config": cmd_config, "top": cmd_top, "engine": cmd_engine, "import-ollama": cmd_import,
+        "config": cmd_config, "top": cmd_top, "engine": cmd_engine, "module": cmd_module, "import-ollama": cmd_import,
     }
     return handler[args.command](args, settings)
 

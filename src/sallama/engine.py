@@ -107,7 +107,8 @@ class ModelSpec:
     # Mixture-of-experts models: how many layers keep their experts in RAM
     # (M7, layout.py). 0: none, or whatever extra_args say.
     cpu_moe: int = 0
-    # Speech models (speech.py): which worker backend, and the model it loads.
+    # Speech models (speech.py) and module models (modules.py): which worker
+    # backend or module, and the model it loads.
     backend: str = ""
     source: str = ""
 

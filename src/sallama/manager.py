@@ -33,13 +33,14 @@ import json
 import logging
 import math
 import os
+import re
 import time
 from collections import defaultdict
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from . import config_edit, gguf, speech
+from . import config_edit, gguf, modules, speech
 from .config import Settings, load_settings, parse_keep_alive, parse_ladder  # noqa: F401 (re-exported)
 from .congestion import BREAKER_MAX_COOLDOWN, FAILURES, Breaker, CongestionLog
 from .cooldown import Parking, resident_fraction, warm
@@ -76,6 +77,7 @@ CPU_RAM_FACTOR = 1.5  # RAM a CPU engine needs, as a multiple of its weights (KV
 
 
 DRAFT_BUFFER = 400 * 2**20  # a draft model's own context and scratch, beyond its weights
+_SPECIALISED = re.compile(r"medgemma|meditron|medllama|biomistral|\bmed(ical|icine)?\b|clinical|biomed", re.I)
 GROW = "larger context"  # why a model is unloaded to grow
 UPGRADE_IDLE = 60.0  # a model partly in RAM moves back to the GPU when idle this long
 
@@ -263,6 +265,8 @@ class ModelManager:
     def _default_engine(self, spec: ModelSpec):
         if spec.kind in speech.FAMILIES:
             return speech.SpeechWorker(spec, self.settings, self.settings.logs_dir)
+        if spec.backend:
+            return modules.engine_for(spec, self.settings)
         return LlamaServer(spec, self.settings.engine, self.settings.logs_dir)
 
     # ── metadata ─────────────────────────────────────────────────────────
@@ -270,6 +274,8 @@ class ModelManager:
         """GGUF metadata of the model's weights, cached by digest."""
         if speech.is_speech(model):
             return {}
+        if modules.is_module(model):
+            return modules.metadata(self.store, model)
         path = self.store.weights_path(model)  # named by digest, so a stable key
         key = str(path)
         if key not in self._meta:
@@ -278,7 +284,7 @@ class ModelManager:
 
     def tensors(self, model: Model) -> gguf.Tensors:
         """Where the weights are (experts per layer, ...), cached by digest."""
-        if speech.is_speech(model):
+        if speech.is_speech(model) or modules.is_module(model):
             return gguf.Tensors()
         path = self.store.weights_path(model)
         if str(path) not in self._tensors:
@@ -315,6 +321,9 @@ class ModelManager:
         kind = self.kind(model)
         if kind in speech.FAMILIES:
             return speech.spec_for(self.store, model, self.settings.model_settings(model.name.display, kind))
+        if modules.is_module(model):
+            return modules.spec_for(self.store, model, self.settings.model_settings(model.name.display, kind),
+                                    self.settings.models.get(model.name.display))
         meta = self.metadata(model)
         ms = self.settings.model_settings(model.name.display, kind)
         trained = int(gguf.arch_value(meta, "context_length") or 0) or 4096
@@ -396,6 +405,9 @@ class ModelManager:
             return {}  # no GPU memory at all (no CUDA context either)
         if spec.kind in speech.FAMILIES:
             return {d: speech.vram_guess(self.store, model) for d in devices_of(spec.device, len(gpus) or 2)}
+        if spec.backend:
+            return {d: modules.vram_guess(self.store, model, spec.ctx_size)
+                    for d in devices_of(spec.device, len(gpus) or 2)}
         # Measured on another single GPU: the same bytes on this one. (gemma4
         # e2b/e4b keep per-layer embeddings in RAM: the formula says 7.5 GB,
         # e4b really takes 4.8 GB.)
@@ -785,8 +797,8 @@ class ModelManager:
     def _spills(self, spec: ModelSpec, model: Model, totals: dict[int, int]) -> bool:
         """Weights larger than the cards they go to: llama-server puts the
         rest in RAM by design (not congestion; not an estimate error)."""
-        if not totals or spec.kind in speech.FAMILIES:
-            return False
+        if not totals or spec.backend:
+            return False  # a speech worker or a module: on one GPU, whole
         target = devices_of(spec.device, len(totals))
         room = sum(totals.get(d, 0) for d in target) - SAFETY * len(target)
         return (sum(self._file_size(p) for p in self.weight_files(model)) or model.size) >= room
@@ -1250,6 +1262,17 @@ class ModelManager:
         except Exception:
             return 0
 
+    def specialised(self, model: Model) -> bool:
+        """A medical or similar model: ``substitutes: auto`` neither replaces
+        it nor lets it answer for another. A list that names it does."""
+        if _SPECIALISED.search(model.name.display):
+            return True
+        try:
+            meta = self.metadata(model)
+        except Exception:
+            return False
+        return any(_SPECIALISED.search(str(meta.get(f"general.{k}") or "")) for k in ("name", "basename", "finetune"))
+
     def _may_substitute(self, model: Model) -> bool:
         try:
             return bool(self.model_settings(model).substitutes) and self.kind(model) not in speech.FAMILIES
@@ -1275,9 +1298,11 @@ class ModelManager:
         if subs == ["auto"]:
             if kind == "embedding":
                 return []
+            if self.specialised(model):
+                return []
             arch = gguf.architecture(self.metadata(model))
-            names = sorted((k for k, l in loaded.items()
-                            if gguf.architecture(self.metadata(l.model)) == arch and l.model.size <= model.size),
+            names = sorted((k for k, l in loaded.items() if not self.specialised(l.model)
+                            and gguf.architecture(self.metadata(l.model)) == arch and l.model.size <= model.size),
                            key=lambda k: -loaded[k].model.size)
         else:
             names = []
@@ -1324,7 +1349,7 @@ class ModelManager:
         its own CPU fallback and is not concerned."""
         try:
             kind = self.kind(model)
-            if kind in speech.FAMILIES:
+            if kind in speech.FAMILIES or modules.is_module(model):
                 return False
             own = self.model_settings(model).cpu_fallback
         except Exception:
