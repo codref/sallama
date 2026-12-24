@@ -16,9 +16,10 @@ def _s(text: str) -> bytes:
     return struct.pack("<Q", len(data)) + data
 
 
-def make_gguf(meta: dict) -> bytes:
-    """A GGUF header with the given metadata and no tensors."""
-    out = b"GGUF" + struct.pack("<IQQ", 3, 0, len(meta))
+def make_gguf(meta: dict, tensors: dict[str, int] | None = None) -> bytes:
+    """A GGUF file with the given metadata and tensors ({name: bytes})."""
+    tensors = tensors or {}
+    out = b"GGUF" + struct.pack("<IQQ", 3, len(tensors), len(meta))
     for key, value in meta.items():
         out += _s(key)
         if isinstance(value, bool):
@@ -35,6 +36,12 @@ def make_gguf(meta: dict) -> bytes:
             out += struct.pack("<IIQ", 9, 5, len(value)) + b"".join(struct.pack("<i", x) for x in value)
         else:
             raise TypeError(value)
+    offset = 0
+    for name, size in tensors.items():
+        out += _s(name) + struct.pack("<IQIQ", 1, size, 24, offset)
+        offset += size
+    if tensors:
+        out += b"\0" * (-len(out) % 32) + b"\0" * offset
     return out
 
 
@@ -60,7 +67,7 @@ def manifest_bytes(store: Store, layers: list[tuple[str, bytes]], config: dict) 
 def add_model(
     store: Store, name: str, *, embedding: bool = True, ctx: int = 32768,
     chat_template: str | None = None, system: str | None = None,
-    arch: str = "qwen3", dim: int = 1024, pad: int = 0,
+    arch: str = "qwen3", dim: int = 1024, pad: int = 0, tensors: dict[str, int] | None = None,
 ) -> None:
     """``pad``: bytes of filler metadata, to make one model's file larger than another's."""
     meta = {"general.architecture": arch, f"{arch}.context_length": ctx, f"{arch}.embedding_length": dim}
@@ -71,7 +78,7 @@ def add_model(
     if chat_template:
         meta["tokenizer.chat_template"] = chat_template
     layers = [
-        (MT_MODEL, make_gguf(meta)),
+        (MT_MODEL, make_gguf(meta, tensors)),
         (MT_TEMPLATE, b"{{ .Prompt }}"),
         (MT_PARAMS, json.dumps({"stop": ["<|im_end|>"], "temperature": 0.6}).encode()),
     ]
@@ -115,6 +122,7 @@ class FakeGpuHost:
         self.totals = totals or {0: 16 * GB, 1: 16 * GB}
         self.layers = layers
         self.fit = fit
+        self.expert_layer: dict[str, int] = {}  # model: bytes of experts per layer (--n-cpu-moe leaves them in RAM)
         self.external: dict[int, int] = {}
         self.engines: list = []
         self.before_alloc = None
@@ -172,7 +180,7 @@ class FakeGpuEngine:
 
     def size(self) -> int:
         name = self.spec.name.rpartition("@")[0] if "@" in self.spec.name else self.spec.name
-        return self.host.sizes.get(name, GB)
+        return self.host.sizes.get(name, GB) - self.spec.cpu_moe * self.host.expert_layer.get(name, 0)
 
     async def start(self):
         import time

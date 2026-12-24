@@ -16,6 +16,7 @@ import yaml
 
 from .engines import OLLAMA_LIB as _OLLAMA_LIB
 from .engines import default_root, engine_env
+from .layout import parse_offload
 from .scheduler import Rule, check_priority
 
 
@@ -164,6 +165,12 @@ class ModelSettings:
     # for (or moved to) the CPU by auto-demote (M6). None: by cpu_kinds and
     # cpu_max_gb.
     cpu_fallback: bool | None = None
+    # Mixture-of-experts models (M7): "auto": keep some experts in RAM when
+    # that spares unloading a model in use; "off": never; a number: always
+    # that many layers. None: the scheduler's.
+    offload: str | int | None = None
+    # Largest context it may grow to on demand (M7); None: the scheduler's.
+    ctx_max: int | None = None
 
 
 def _default_park_dir() -> Path:
@@ -232,6 +239,17 @@ class SchedulerSettings:
     # apply: moved there (device: cpu, pin: true written to the config).
     auto_demote: str = "suggest"
     auto_demote_threshold: int = 5
+    # Experts of mixture-of-experts models in RAM (M7, layout.py), at most
+    # this much over all models, and never into ram_reserve_bytes.
+    offload: str = "auto"
+    offload_max_ram_bytes: int = 48 * 10**9
+    # A model used this recently is worth keeping: another one goes partly
+    # to RAM rather than unload it. Also how long a model stays in such a
+    # layout before moving back to the GPU when there is room.
+    offload_protect: float = 10 * 60
+    # Chat contexts grow on demand, doubling up to this (or the model's own
+    # ctx_max, and never beyond what it was trained for).
+    ctx_max: int = 131072
 
 
 # Scheduler knobs that `sallama scheduler KEY VALUE` and the UI may change.
@@ -243,10 +261,18 @@ SCHEDULER_KEYS = {
     "on_congestion": "ladder", "substitute_after": "duration", "breaker_threshold": "int",
     "breaker_window": "duration", "breaker_cooldown": "duration", "substitute_report": "report",
     "cpu_kinds": "kinds", "cpu_max_gb": "gb", "auto_demote": "demote", "auto_demote_threshold": "int",
+    "offload": "offload", "offload_max_ram_gb": "gb", "offload_protect": "duration", "ctx_max": "ctx",
 }
 
 DEMOTE_MODES = ("off", "suggest", "apply")
 CPU_KINDS = ("embedding", "completion")
+
+
+def parse_offload_mode(value) -> str:
+    mode = parse_offload(value)
+    if not isinstance(mode, str):
+        raise ValueError("offload must be auto or off here (a number of layers is set per model)")
+    return mode
 
 
 def parse_kinds(value) -> list[str]:
@@ -391,6 +417,8 @@ class Settings:
             on_congestion=own.on_congestion or base.on_congestion,
             substitutes=own.substitutes if own.substitutes is not None else base.substitutes,
             cpu_fallback=own.cpu_fallback if own.cpu_fallback is not None else base.cpu_fallback,
+            offload=own.offload if own.offload is not None else base.offload,
+            ctx_max=own.ctx_max or base.ctx_max,
         )
 
     def apply(self, other: "Settings") -> list[str]:
@@ -423,7 +451,21 @@ def _model_settings(raw: dict | None) -> ModelSettings:
         on_congestion=parse_ladder(raw["on_congestion"]) if raw.get("on_congestion") else None,
         substitutes=parse_substitutes(raw["substitutes"]) if raw.get("substitutes") is not None else None,
         cpu_fallback=parse_bool(raw["cpu_fallback"]) if raw.get("cpu_fallback") is not None else None,
+        offload=parse_offload(raw["offload"]) if raw.get("offload") is not None else None,
+        ctx_max=parse_ctx(raw["ctx_max"]) if raw.get("ctx_max") is not None else None,
     )
+
+
+def parse_ctx(value) -> int:
+    """Tokens: 131072 or "128k"."""
+    text = str(value).strip().lower()
+    try:
+        n = int(text.removesuffix("k")) * (1024 if text.endswith("k") else 1)
+    except ValueError:
+        raise ValueError(f"expected a number of tokens (e.g. 128k), not {value!r}") from None
+    if n < 512:
+        raise ValueError(f"context out of range: {n}")
+    return n
 
 
 def parse_bool(value) -> bool:
@@ -440,7 +482,8 @@ def parse_bool(value) -> bool:
 def _scheduler_settings(raw: dict | None) -> SchedulerSettings:
     raw = raw or {}
     s = SchedulerSettings()
-    for key in ("min_residency", "cooldown", "load_wait", "substitute_after", "breaker_window", "breaker_cooldown"):
+    for key in ("min_residency", "cooldown", "load_wait", "substitute_after", "breaker_window", "breaker_cooldown",
+                "offload_protect"):
         if raw.get(key) is not None:
             setattr(s, key, parse_keep_alive(raw[key], getattr(s, key)))
     for key in ("parking", "move_to_fit", "affinity", "safety_adaptive"):
@@ -462,9 +505,13 @@ def _scheduler_settings(raw: dict | None) -> SchedulerSettings:
     for key in ("park_min_tokens", "congestion_log_days", "breaker_threshold", "auto_demote_threshold"):
         if raw.get(key) is not None:
             setattr(s, key, int(raw[key]))
-    for key in ("park_ram", "page_cache", "ram_reserve", "safety_max", "cpu_max"):
+    for key in ("park_ram", "page_cache", "ram_reserve", "safety_max", "cpu_max", "offload_max_ram"):
         if raw.get(f"{key}_gb") is not None:
             setattr(s, f"{key}_bytes", int(float(raw[f"{key}_gb"]) * 10**9))
+    if raw.get("offload") is not None:
+        s.offload = parse_offload_mode(raw["offload"])
+    if raw.get("ctx_max") is not None:
+        s.ctx_max = parse_ctx(raw["ctx_max"])
     if raw.get("park_dir"):
         s.park_dir = Path(raw["park_dir"]).expanduser()
     return s

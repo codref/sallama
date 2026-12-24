@@ -31,6 +31,10 @@ Reasons:
   open (never counted as a failure, so client retries do not keep it open).
 - ``breaker``: the breaker opened, closed, or went half-open (``detail``).
 - ``substituted``, ``demoted_cpu``: ladder steps taken instead of loading.
+- ``offloaded``: loaded with some experts in RAM rather than unload a model
+  in use (M7); ``restored_full``: moved back to the GPU when there was room.
+- ``ctx_grown``: reloaded with a larger context for a request that needed it;
+  ``ctx_refused``: it needed more than the model can have here.
 
 ``Breaker``: per model instance, failed loads (``FAILURES``) within a window
 open it; while open no memory is touched and requests are refused, except
@@ -57,7 +61,7 @@ log = logging.getLogger(__name__)
 
 REASONS = ("no_room", "oom_retry", "oom_failed", "load_wait_timeout", "work_oom", "partial_offload",
            "thrash", "evicted_for", "cpu_fallback", "estimate", "refused", "breaker", "substituted",
-           "demoted_cpu")
+           "demoted_cpu", "offloaded", "restored_full", "ctx_grown", "ctx_refused")
 # Failures: what a circuit breaker will count (phase 3).
 FAILURES = ("oom_failed", "load_wait_timeout")
 RECENT = 2000

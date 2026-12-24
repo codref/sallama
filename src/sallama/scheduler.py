@@ -204,6 +204,8 @@ class PriorityGate:
 GB = 10**9
 CUDA_CONTEXT = 350 * 2**20  # per GPU an engine uses
 COMPUTE_BUFFER = 600 * 2**20  # scratch for one batch, roughly; measured values replace it
+CONTEXT_BUFFER = 3072  # and it grows with the context: bytes per token (128k: 400 MB)
+OFFLOAD_BUFFER = 400 * 2**20  # the larger batches used with experts in RAM (engine.OFFLOAD_ARGS)
 _KV_BYTES = {"f32": 4.0, "f16": 2.0, "bf16": 2.0, "q8_0": 34 / 32, "q5_1": 24 / 32, "q5_0": 22 / 32,
              "q4_1": 20 / 32, "q4_0": 18 / 32, "iq4_nl": 18 / 32}
 
@@ -223,7 +225,7 @@ def devices_of(device: str | None, n_gpus: int = 2) -> list[int]:
     return out or list(range(n_gpus))
 
 
-def _flag(args: list[str], name: str) -> str | None:
+def flag(args: list[str], name: str) -> str | None:
     for i, a in enumerate(args):
         if a == name and i + 1 < len(args):
             return args[i + 1]
@@ -232,9 +234,11 @@ def _flag(args: list[str], name: str) -> str | None:
     return None
 
 
-def kv_bytes(meta: dict, ctx: int, parallel: int, extra_args: list[str], *, ubatch: int = 512) -> int:
+def kv_bytes(meta: dict, ctx: int, parallel: int, extra_args: list[str], *, ubatch: int = 512,
+             recurrent: frozenset[int] = frozenset()) -> int:
     """KV cache size on the GPU. Sliding-window layers keep only their window
-    per sequence; layers that share another layer's KV keep none."""
+    per sequence; layers that share another layer's KV, and ``recurrent``
+    (state-space) ones, keep none."""
     arch = meta.get("general.architecture", "")
 
     def get(key, default=None):
@@ -260,11 +264,13 @@ def kv_bytes(meta: dict, ctx: int, parallel: int, extra_args: list[str], *, ubat
     else:
         swa = [False] * layers
     shared = int(get("attention.shared_kv_layers") or 0)
-    k_type = (_flag(extra_args, "--cache-type-k") or _flag(extra_args, "-ctk") or "f16").lower()
-    v_type = (_flag(extra_args, "--cache-type-v") or _flag(extra_args, "-ctv") or "f16").lower()
+    k_type = (flag(extra_args, "--cache-type-k") or flag(extra_args, "-ctk") or "f16").lower()
+    v_type = (flag(extra_args, "--cache-type-v") or flag(extra_args, "-ctv") or "f16").lower()
     kb, vb = _KV_BYTES.get(k_type, 2.0), _KV_BYTES.get(v_type, 2.0)
     total = 0.0
     for i in range(max(0, layers - shared)):
+        if i in recurrent:
+            continue
         h = heads[i % len(heads)]  # per-layer arrays; a shorter one repeats
         if window and swa[i % len(swa)]:
             cells = min(ctx, window * max(1, parallel) + ubatch)
@@ -279,7 +285,7 @@ def split_ratio(extra_args: list[str], devices: list[int], totals: dict[int, int
     proportion to each card's memory (llama-server's default)."""
     if len(devices) == 1:
         return {devices[0]: 1.0}
-    raw = _flag(extra_args, "--tensor-split") or _flag(extra_args, "-ts")
+    raw = flag(extra_args, "--tensor-split") or flag(extra_args, "-ts")
     parts: list[float] = []
     if raw:
         try:
@@ -295,12 +301,16 @@ def split_ratio(extra_args: list[str], devices: list[int], totals: dict[int, int
 def estimate_vram(
     meta: dict, *, weights: int, extras: int, ctx: int, parallel: int, extra_args: list[str],
     devices: list[int], totals: dict[int, int], embedding: bool = False,
+    recurrent: frozenset[int] = frozenset(), offloading: bool = False,
 ) -> dict[int, int]:
-    """Bytes needed on each GPU: weights (plus projector and draft model) and
-    KV split like llama-server splits layers, a CUDA context and compute
-    buffer on each card."""
-    kv = kv_bytes(meta, ctx, 1 if embedding else parallel, extra_args, ubatch=ctx if embedding else 512)
-    compute = COMPUTE_BUFFER + (ctx * 4096 if embedding else 0)  # embeddings run a whole input per batch
+    """Bytes needed on each GPU: weights (plus projector and draft model, less
+    what stays in RAM) and KV split like llama-server splits layers, a CUDA
+    context and compute buffer on each card."""
+    kv = kv_bytes(meta, ctx, 1 if embedding else parallel, extra_args, ubatch=ctx if embedding else 512,
+                  recurrent=recurrent)
+    compute = COMPUTE_BUFFER + ctx * (4096 if embedding else CONTEXT_BUFFER)  # embeddings run a whole input per batch
+    if offloading:
+        compute += OFFLOAD_BUFFER
     ratio = split_ratio(extra_args, devices, totals)
     return {d: int((weights + extras + kv) * r + CUDA_CONTEXT + compute) for d, r in ratio.items()}
 

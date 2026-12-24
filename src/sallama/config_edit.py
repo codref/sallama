@@ -16,9 +16,10 @@ from ruamel.yaml import YAML
 from ruamel.yaml.scalarstring import DoubleQuotedScalarString
 
 from .config import (
-    DEMOTE_MODES, SCHEDULER_KEYS, SUBSTITUTE_REPORTS, parse_bool, parse_keep_alive, parse_kinds, parse_ladder,
-    parse_substitutes,
+    DEMOTE_MODES, SCHEDULER_KEYS, SUBSTITUTE_REPORTS, parse_bool, parse_ctx, parse_keep_alive, parse_kinds,
+    parse_ladder, parse_offload_mode, parse_substitutes,
 )
+from .layout import parse_offload
 from .scheduler import Rule, check_priority
 
 # What can be set per model, and when it takes effect.
@@ -34,6 +35,8 @@ SETTABLE = {
     "on_congestion": "now",
     "substitutes": "now",
     "cpu_fallback": "now",
+    "offload": "next_load",
+    "ctx_max": "now",
 }
 
 _DEVICE = re.compile(r"^(CUDA\d+)(,CUDA\d+)*$")
@@ -81,6 +84,10 @@ def validate(key: str, value):
         return ",".join(parse_ladder(value))
     if key == "substitutes":
         return ",".join(parse_substitutes(value)) or "off"
+    if key == "offload":
+        return parse_offload(value)
+    if key == "ctx_max":
+        return parse_ctx(value)
     if key == "extra_args":
         if isinstance(value, list):
             return [str(a) for a in value]
@@ -129,6 +136,10 @@ def validate_scheduler(key: str, value):
         if text not in DEMOTE_MODES:
             raise ValueError(f"{key} must be one of: {', '.join(DEMOTE_MODES)}")
         return text
+    if kind == "offload":
+        return parse_offload_mode(value)
+    if kind == "ctx":
+        return parse_ctx(value)
     if kind == "report":
         text = str(value).strip().lower()
         if text not in SUBSTITUTE_REPORTS:

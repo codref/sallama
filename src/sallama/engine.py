@@ -104,19 +104,33 @@ class ModelSpec:
     # it would clear idle slots on every new task (with --kv-unified), and a
     # cleared slot cannot be parked or kept for its conversation.
     own_slots: bool = False
+    # Mixture-of-experts models: how many layers keep their experts in RAM
+    # (M7, layout.py). 0: none, or whatever extra_args say.
+    cpu_moe: int = 0
     # Speech models (speech.py): which worker backend, and the model it loads.
     backend: str = ""
     source: str = ""
 
     def fingerprint(self, engine: str = "") -> str:
         """Identifies the KV layout: a parked cache restores only into an
-        engine started with the same weights, context, slots, KV type and
-        build. The GPU does not matter (saved state is host format)."""
+        engine started with the same weights, slots, KV type and build. Not
+        the GPU, the context size or what is offloaded: saved state is host
+        format (M7 phase 0: saved at 32k, restored at 64k with other experts
+        in RAM, 7914 of 7919 tokens reused)."""
+        return self._hash([str(self.weights), self.parallel, str(self.draft or ""), str(self.projector or ""),
+                           _without_flag(self.extra_args, *SPLIT_FLAGS), engine])
+
+    def memory_id(self, engine: str = "") -> str:
+        """Identifies what the engine takes on a GPU, for measured memory."""
+        key = [str(self.weights), self.ctx_size, self.parallel, str(self.draft or ""),
+               str(self.projector or ""), self.extra_args, engine]
+        return self._hash([*key, self.cpu_moe] if self.cpu_moe else key)
+
+    @staticmethod
+    def _hash(key: list) -> str:
         import hashlib
 
-        key = json.dumps([str(self.weights), self.ctx_size, self.parallel, str(self.draft or ""),
-                          str(self.projector or ""), self.extra_args, engine], sort_keys=True)
-        return hashlib.sha1(key.encode()).hexdigest()[:12]
+        return hashlib.sha1(json.dumps(key, sort_keys=True).encode()).hexdigest()[:12]
 
     @property
     def ctx_per_slot(self) -> int:
@@ -125,6 +139,28 @@ class ModelSpec:
         if self.kind != "embedding":
             return self.ctx_size
         return max(1, self.ctx_size // max(1, self.parallel))
+
+
+# How to split over several GPUs: means nothing on one (a layout may move a
+# model with a configured split to a single card).
+SPLIT_FLAGS = ("--tensor-split", "-ts")
+# With experts in RAM, large prompt batches are worth it: the experts are sent
+# to the GPU once per batch (gemma4:26b, 15 layers: prompts 653 -> 1567
+# tok/s, for 400 MB more on the GPU). They change nothing for the writing
+# speed, nor for models fully on the GPU.
+OFFLOAD_ARGS = ["--batch-size", "2048", "--ubatch-size", "2048"]
+
+
+def _without_flag(args: list[str], *names: str) -> list[str]:
+    out, skip = [], False
+    for a in args:
+        if skip:
+            skip = False
+        elif a in names:
+            skip = True
+        elif not a.startswith(tuple(n + "=" for n in names)):
+            out.append(a)
+    return out
 
 
 def _die_with_parent() -> None:
@@ -211,7 +247,12 @@ def build_argv(spec: ModelSpec, binary: str, port: int) -> list[str]:
         # the engine aborts. gemma4:26b: 116 -> 169-193 tok/s, ~60% accepted.
         argv += ["--model-draft", str(spec.draft), "--spec-type", "draft-mtp",
                  "--spec-draft-n-max", str(spec.draft_tokens)]
-    return argv + list(spec.extra_args)
+    extra = list(spec.extra_args)
+    if spec.cpu_moe:
+        argv += ["--n-gpu-layers", "99", "--n-cpu-moe", str(spec.cpu_moe), *OFFLOAD_ARGS]
+    if spec.device and "," not in spec.device:
+        extra = _without_flag(extra, *SPLIT_FLAGS)
+    return argv + extra
 
 
 class LlamaServer:
