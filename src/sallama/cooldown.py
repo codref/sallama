@@ -275,12 +275,13 @@ class Parking:
             return 0
         return await self._restore_one(entry, ps, engine, slot)
 
-    async def restore(self, model: str, fingerprint: str, engine, parallel: int | None = None
-                      ) -> tuple[int, dict[int, str]]:
+    async def restore(self, model: str, fingerprint: str, engine, parallel: int | None = None,
+                      ctx_size: int | None = None) -> tuple[int, dict[int, str]]:
         """Into a freshly loaded engine: the slots parked at unload, each into
         the slot it held. Returns (tokens restored, {slot: session}). Caches
-        from other settings (context, KV type, build) are discarded; caches
-        parked for a conversation while the model was loaded wait for it."""
+        from other settings (KV type, build) are discarded; caches parked for
+        a conversation while the model was loaded wait for it, as do those
+        longer than ``ctx_size`` (the conversation makes the context grow)."""
         entry = self.entries.get(model)
         if entry is None:
             return 0, {}
@@ -291,6 +292,8 @@ class Parking:
         restored, owners = 0, {}
         for ps in [s for s in entry.slots if s.slot is not None]:
             if parallel is not None and ps.slot >= parallel:
+                continue
+            if ctx_size is not None and restored + ps.tokens > ctx_size:
                 continue
             n = await self._restore_one(entry, ps, engine, ps.slot)
             if n:

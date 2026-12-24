@@ -106,6 +106,7 @@ class RequestInfo:
     # (M6 substitution): prompt_tokens (estimate), vision, tools.
     needs: dict = field(default_factory=dict)
     no_substitute: bool = False  # X-Sallama-No-Substitute
+    num_ctx: int = 0  # Ollama's option: the context the client would like
 
     @property
     def label(self) -> str:

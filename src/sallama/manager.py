@@ -45,7 +45,7 @@ from .congestion import BREAKER_MAX_COOLDOWN, FAILURES, Breaker, CongestionLog
 from .cooldown import Parking, resident_fraction, warm
 from .engine import LlamaServer, ModelSpec, ModelUnavailable, OutOfMemory
 from .gpu import gpu_status, ram_status
-from .layout import OFFLOAD_STEP, UPGRADE_SHARE, least_offload
+from .layout import OFFLOAD_STEP, UPGRADE_SHARE, context_step, least_offload
 from .scheduler import (
     PriorityGate, Resident, choose_victims, classify, current_request, devices_of, estimate_vram,
     eviction_score, flag, rank,
@@ -76,6 +76,7 @@ CPU_RAM_FACTOR = 1.5  # RAM a CPU engine needs, as a multiple of its weights (KV
 
 
 DRAFT_BUFFER = 400 * 2**20  # a draft model's own context and scratch, beyond its weights
+GROW = "larger context"  # why a model is unloaded to grow
 UPGRADE_IDLE = 60.0  # a model partly in RAM moves back to the GPU when idle this long
 
 
@@ -221,6 +222,10 @@ class ModelManager:
         self._pending: dict[str, list[tuple[float, str]]] = defaultdict(list)
         self._meta: dict[str, dict] = {}
         self._tensors: dict[str, gguf.Tensors] = {}
+        # Contexts grown on demand (M7), until the model unloads; and models
+        # being emptied to grow (new requests wait for the event).
+        self.ctx_want: dict[str, int] = {}
+        self._growing: dict[str, asyncio.Event] = {}
         self._reaper: asyncio.Task | None = None
         self._tasks: set[asyncio.Task] = set()
         self._pin_tried: dict[str, float] = {}
@@ -650,6 +655,9 @@ class ModelManager:
             del self._loaded[key]
             self.stats.unload(key, "engine exited")
         spec = self.instance_spec(model, placement)
+        base_ctx = spec.ctx_size
+        if self.ctx_want.get(key, 0) > base_ctx:
+            spec = replace(spec, ctx_size=self.ctx_want[key])
         probe = self._breaker_gate(key, priority)
         steps = fallbacks and bool(self.steps_before_refuse(model))
         sch = self.settings.scheduler
@@ -670,6 +678,7 @@ class ModelManager:
         except NoRoom:
             raise
         except OutOfMemory as exc:
+            self.ctx_want.pop(key, None)
             self._breaker_failure(key, priority, getattr(exc, "congestion_reason", "oom_failed"), str(exc))
             if steps:
                 raise NoRoom(str(exc), reason=getattr(exc, "congestion_reason", "oom_failed"), failed=True) from exc
@@ -685,7 +694,7 @@ class ModelManager:
         if spec.slot_dir is not None:
             try:
                 restored, owners = await self.parking.restore(
-                    key, spec.fingerprint(self._engine_id()), engine, spec.parallel)
+                    key, spec.fingerprint(self._engine_id()), engine, spec.parallel, spec.ctx_size)
             except Exception as exc:
                 log.warning("restoring parked cache of %s failed: %s", key, exc)
         slots = []
@@ -697,6 +706,9 @@ class ModelManager:
         loaded = Loaded(model, spec, engine, self.default_keep_alive(model), time.time(),
                         auto_placed=auto, restored_tokens=restored, slots=slots)
         self._loaded[key] = loaded
+        if spec.ctx_size > base_ctx:
+            self.congestion_event(key, "ctx_grown", device=spec.device or "",
+                                  detail=f"context {base_ctx} -> {spec.ctx_size}; {restored} tokens of cache kept")
         if spec.cpu_moe and auto:
             self.congestion_event(key, "offloaded", **self._decided(key),
                                   detail=f"experts of {spec.cpu_moe} layers in RAM "
@@ -902,6 +914,111 @@ class ModelManager:
                      key, {d: round(b / 1e9, 1) for d, b in need.items()}, ", ".join(choice.blocked) or "none")
             self.congestion_event(key, "no_room", victims=list(choice.victims), **self._decided(key))
         return option, auto
+
+    # ── contexts that grow (M7) ──────────────────────────────────────────
+    def context_limit(self, model: Model) -> int:
+        """The largest context sallama may give a chat model."""
+        ms, base = self.model_settings(model), self.spec(model).ctx_size
+        trained = int(gguf.arch_value(self.metadata(model), "context_length") or 0) or base
+        return max(base, min(trained, ms.ctx_max or self.settings.scheduler.ctx_max))
+
+    async def _context_fits(self, model: Model, ctx: int) -> bool:
+        """This context could be loaded once everything unpinned is gone."""
+        gpus = await asyncio.to_thread(self._gpu_reader)
+        if not gpus:
+            return True
+        key = model.name.display
+        other = self._other_vram(gpus)
+        room = {g["index"]: g["total"] - other.get(g["index"], 0) - self.safety(g["index"]) for g in gpus}
+        for r in self.residents(gpus, exclude=key):
+            if r.pinned:
+                for d, b in r.vram.items():
+                    room[d] = room.get(d, 0) - b
+        spec = replace(self.spec(model), ctx_size=ctx)
+        for option, _ in self._placements(model, spec, gpus):
+            if all(b <= room.get(d, 0) for d, b in self.estimate(model, option, gpus, cap=False).items()):
+                return True
+        return await self._least_offload(model, spec, gpus, room) is not None
+
+    async def context_window_max(self, model: Model) -> int:
+        """The window a request can get here: what it has, or can grow to."""
+        now = self.context_window(model)
+        if self.kind(model) != "completion":
+            return now
+        base, limit = self.spec(model).ctx_size, self.context_limit(model)
+        sizes = {context_step(base * 2**i + 1, base, limit) for i in range(12)}
+        for ctx in sorted((s for s in sizes if s > now), reverse=True):
+            if await self._context_fits(model, ctx):
+                return ctx
+        return now
+
+    async def _context_needed(self, loaded: Loaded | None, needs: dict, current: int) -> tuple[int, int]:
+        """(tokens of the prompt, with room for the reply): counted by the
+        engine when that decides whether it fits, else estimated."""
+        reply = int(needs.get("reply") or min(4096, current // 8))
+        if needs.get("exact"):
+            return needs["exact"], needs["exact"] + reply
+        text, images = needs.get("text") or "", int(needs.get("image_tokens") or 0)
+        tokens = len(text) * 2 // 7  # 3.5 characters a token
+        if len(text) // 2 + images + reply > current >= len(text) // 6 + images + reply:
+            tokenize = getattr(loaded.engine, "tokenize", None) if loaded is not None and loaded.engine.alive else None
+            if tokenize is not None:
+                try:
+                    tokens = len(await tokenize(text))
+                except Exception as exc:
+                    log.debug("cannot count tokens: %s", exc)
+        return tokens + images, tokens + images + reply
+
+    async def _fit_context(self, model: Model, key: str) -> tuple[str, str | None] | None:
+        """Make the context large enough for the current request: note the size
+        for the coming load, or empty the loaded engine so that it loads
+        again larger. When it cannot, a substitute with a larger window
+        (model, placement), or None: the engine answers that it is too long."""
+        info = current_request.get()
+        if info is None or not (info.needs or info.num_ctx) or self.kind(model) != "completion":
+            return None
+        while key in self._growing:
+            await self._growing[key].wait()
+        loaded = self._loaded.get(key)
+        base = self.spec(model).ctx_size
+        current = loaded.spec.ctx_size if loaded is not None else max(base, self.ctx_want.get(key, 0))
+        prompt, need = await self._context_needed(loaded, info.needs, current)
+        limit = self.context_limit(model)
+        need = max(need, min(info.num_ctx, limit))
+        if need <= current:
+            return None
+        target = context_step(need, base, limit)
+        if target <= current and prompt < current:
+            return None  # at the limit: it runs, with less room for the reply
+        if target <= current or prompt >= target or not await self._context_fits(model, target):
+            if prompt < current:
+                return None
+            self.congestion_event(key, "ctx_refused",
+                                  detail=f"needs {need} tokens, has {current}, limit {limit}")
+            if self._may_substitute(model) and not info.no_substitute:
+                return await self._substitute(model, info.priority, None, "context")
+            return None
+        while key in self._growing:  # another request may have started while we counted
+            await self._growing[key].wait()
+        loaded = self._loaded.get(key)
+        if loaded is not None and loaded.spec.ctx_size >= target:
+            return None
+        if loaded is None:
+            self.ctx_want[key] = max(target, self.ctx_want.get(key, 0))
+            return None
+        log.info("%s: a request needs %d tokens; its context grows from %d to %d", key, need, current, target)
+        event = self._growing[key] = asyncio.Event()
+        try:
+            deadline = time.monotonic() + self.settings.scheduler.load_wait
+            while self._loaded.get(key) is loaded and not await self.unload(key, GROW):
+                if time.monotonic() > deadline:
+                    raise ModelUnavailable(f"{key} is busy; its context cannot grow now", reason="ctx_busy")
+                await asyncio.sleep(0.1)
+            self.ctx_want[key] = target
+        finally:
+            del self._growing[key]
+            event.set()
+        return None
 
     # ── experts in RAM (M7) ──────────────────────────────────────────────
     def _in_use(self, names: list[str], residents: list[Resident], now: float) -> bool:
@@ -1439,11 +1556,14 @@ class ModelManager:
         gate = self.gate(key)
         alt = None
         try:
+            if placement is None and not _fallback:
+                alt = await self._fit_context(model, key)
             try:
-                async with self._locks[key]:
-                    loaded = await self._ensure_loaded(model, priority, placement, fallbacks=not _fallback)
-                    loaded.waiting += 1
-                    loaded.keep_alive = ka
+                if alt is None:
+                    async with self._locks[key]:
+                        loaded = await self._ensure_loaded(model, priority, placement, fallbacks=not _fallback)
+                        loaded.waiting += 1
+                        loaded.keep_alive = ka
             except NoRoom as exc:
                 alt = await self._step_down(model, priority, placement, exc)
                 if alt is None and exc.failed:
@@ -1619,6 +1739,8 @@ class ModelManager:
                 spec = replace(spec, name=loaded.spec.name, device=loaded.spec.device)
             if loaded.auto_placed and loaded.spec.cpu_moe and self.may_offload(loaded.model):
                 spec = replace(spec, cpu_moe=loaded.spec.cpu_moe)
+            if self.ctx_want.get(loaded.key, 0) > spec.ctx_size:
+                spec = replace(spec, ctx_size=loaded.spec.ctx_size)
             return spec != loaded.spec
         except Exception:
             return False
@@ -1670,6 +1792,8 @@ class ModelManager:
                 await loaded.engine.stop()
             finally:
                 self.unloading.discard(key)
+        if reason not in (GROW, "reload"):
+            self.ctx_want.pop(key, None)  # the next load starts small again
         self.unloaded_at[key] = time.time()
         self.stats.unload(key, reason)
         return True

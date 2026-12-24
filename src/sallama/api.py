@@ -10,6 +10,7 @@ import asyncio
 import base64
 import contextlib
 import json
+import re
 import math
 import struct
 import time
@@ -148,13 +149,47 @@ def _note_needs(body: dict) -> None:
     if info is None:
         return
     messages = body.get("messages") if isinstance(body.get("messages"), list) else []
-    chars = len(json.dumps(messages, ensure_ascii=False)) if messages else len(str(body.get("prompt") or ""))
+    images, texts = 0, []
+    for m in messages:
+        content = m.get("content") if isinstance(m, dict) else m
+        if isinstance(content, list):  # an image is a few hundred tokens, not its base64 text
+            pictures = [p for p in content if isinstance(p, dict) and p.get("type") in ("image_url", "input_image")]
+            images += len(pictures)
+            m = {**m, "content": [p for p in content if p not in pictures]}
+        texts.append(json.dumps(m, ensure_ascii=False))
+    text = "\n".join(texts) if messages else str(body.get("prompt") or "")
+    if body.get("tools"):
+        text += json.dumps(body["tools"], ensure_ascii=False)
     limit = body.get("max_tokens") or body.get("max_completion_tokens") or body.get("n_predict") or 0
-    vision = any(isinstance(m, dict) and isinstance(m.get("content"), list) and any(
-        isinstance(p, dict) and p.get("type") in ("image_url", "input_image") for p in m["content"])
-        for m in messages)
-    info.needs = {"prompt_tokens": chars // 3 + int(limit if isinstance(limit, int) and limit > 0 else 0),
-                  "vision": vision, "tools": bool(body.get("tools"))}
+    limit = limit if isinstance(limit, int) and limit > 0 else 0
+    info.needs = {"prompt_tokens": len(text) // 3 + images * IMAGE_TOKENS + limit,
+                  "vision": bool(images), "tools": bool(body.get("tools")),
+                  # For the context (M7): the text to count, and room for the reply.
+                  "text": text, "image_tokens": images * IMAGE_TOKENS, "reply": min(limit, REPLY_ROOM)}
+
+
+IMAGE_TOKENS = 1200  # generous, for one image
+REPLY_ROOM = 4096  # most tokens kept for the reply when sizing the context, whatever max_tokens says
+_TOO_LONG = re.compile(r"\((\d+) tokens\) exceeds the available context|Prompt length (\d+) exceeds")
+
+
+def _grow_for(exc: Exception) -> bool:
+    """The engine counted the prompt and it is too long: note the exact count,
+    so that trying again makes the context grow. False if it said something
+    else, or this was the second try."""
+    info = current_request.get()
+    m = _TOO_LONG.search(str(exc)) if isinstance(exc, UpstreamError) else None
+    if m is None or info is None or info.needs.get("exact"):
+        return False
+    info.needs["exact"] = int(m[1] or m[2])
+    return True
+
+
+def _note_num_ctx(body: dict) -> None:
+    info, options = current_request.get(), body.get("options")
+    value = options.get("num_ctx") if isinstance(options, dict) else None
+    if info is not None and isinstance(value, int) and value > 0:
+        info.num_ctx = value
 
 
 def _usage_tokens(usage: dict | None) -> int:
@@ -172,9 +207,18 @@ async def _open_stream(manager: ModelManager, name: str, keep_alive, path: str, 
     errors raise here, so they become a proper HTTP error; the caller closes
     the stack when the stream ends, which also releases the model.
     """
-    stack = contextlib.AsyncExitStack()
     requested_at = time.time()
     _note_needs(body)
+    try:
+        return await _try_open(manager, name, keep_alive, path, body, requested_at)
+    except UpstreamError as exc:
+        if not _grow_for(exc):
+            raise
+    return await _try_open(manager, name, keep_alive, path, body, requested_at)
+
+
+async def _try_open(manager: ModelManager, name: str, keep_alive, path: str, body: dict, requested_at: float):
+    stack = contextlib.AsyncExitStack()
     try:
         lease = await stack.enter_async_context(manager.use(name, keep_alive, session=_session(body)))
         engine = lease.engine
@@ -511,6 +555,8 @@ def create_app(
             # Not in Ollama's API: the window as served (model_info keeps the
             # trained length from the GGUF).
             "context_window": window,
+            # What it grows to when a request needs more (M7).
+            "context_window_max": await manager.context_window_max(model),
         }
 
     @app.get("/api/ps")
@@ -602,6 +648,7 @@ def create_app(
                 "done_reason": reason, "done": True, "load_duration": int(load_s * 1e9),
             }
         up = _ollama_upstream(store, model, body, messages)
+        _note_num_ctx(body)
         return await ollama_reply(
             manager, name, "/v1/chat/completions", up,
             stream=body.get("stream", True) is not False, generate=False, keep_alive=keep_alive,
@@ -624,6 +671,7 @@ def create_app(
                 "done": True, "done_reason": reason, "load_duration": int(load_s * 1e9),
             }
         stream = body.get("stream", True) is not False
+        _note_num_ctx(body)
         if body.get("raw"):
             # Prompt already formatted by the caller: no chat template.
             up = {
@@ -713,13 +761,22 @@ def create_app(
 
         if not up.get("stream"):
             _note_needs(up)
-            try:
+
+            async def once():
                 async with manager.use(name, keep_alive, session=_session(up)) as lease:
                     reply = await lease.engine.request(path, lease.body(up))
                     lease.tokens = _usage_tokens(reply.get("usage"))
-                    headers = _window_header(lease)
                     if lease.routed_from and isinstance(reply, dict):
                         reply["model"] = _reported_name(manager, name, lease)
+                    return reply, _window_header(lease)
+
+            try:
+                try:
+                    reply, headers = await once()
+                except UpstreamError as exc:
+                    if not _grow_for(exc):
+                        raise
+                    reply, headers = await once()
             except Exception as exc:
                 record(None, str(exc)[:300])
                 raise
