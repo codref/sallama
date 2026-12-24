@@ -1279,9 +1279,54 @@ Exit:
   `deploy/check.sh`, and confirm llama-server starts with `--device none`
   and no CUDA context.
 
+**M7 — Memory layouts, growing contexts, engine modules (2026-12-24): built, not deployed.**
+
+Why: bonsai-2:27b and gemma4:26b had unloaded each other 31 times (15
+`thrash`, 18 `oom_retry`), and 32k of context is often too little.
+
+- **Measured first** (`bench/layouts.py`, `bench/results/m7_layouts.jsonl`,
+  GPU1). gemma4:26b with the experts of 15 layers in RAM: 10.8 GB and 52
+  tok/s; of all 30: 4.2 GB and 38 (45 with its draft model). `--ubatch-size
+  2048` makes it read prompts 2.4 times faster in that layout (653 -> 1567
+  tok/s). `--moe-cache-mib` is slower: not used. A slot saved at 32k restores
+  at 64k, with other experts in RAM (7914 of 7919 tokens).
+- **Estimates** (`gguf.read_tensors`): bytes of experts per layer, layers
+  without a KV cache (qwen35, qwen4exp), embeddings that stay in RAM.
+- **Planner** (`layout.py`, `manager._make_room`): fully on a GPU, unloading
+  nothing or only what nobody used for `offload_protect`; else the fewest
+  experts in RAM (steps of 3 layers) that keep models in use loaded; else a
+  loaded model that can shrink gives way and comes back smaller, even if
+  just loaded; else M6. Out of memory on load: more experts to RAM before
+  anything is unloaded. Back to the GPU after `offload_protect`, when idle
+  for a minute. Not a step of `on_congestion`: it runs before the ladder;
+  `offload: off` turns it off.
+- **Contexts** (`manager._fit_context`): the prompt is estimated, counted by
+  the engine when that decides, and the engine's own "too long" error is
+  retried once with its exact count. Sizes double up to `ctx_max`. Requests
+  running finish first; new ones wait. `num_ctx` raises, never shrinks.
+- **Modules** (`modules.py`, `neutrino.py`): Neutrino-2, always with its
+  4-bit cache and one conversation slot (with two, or with the standard cache
+  at 131k, it forgot its prompt cache), at 131k from the start: 0.8 GB more
+  than 32k. 1.5 GB is kept free for what long prompts add.
+- **Fixed on the way**: a model squeezed in with layers in RAM had that
+  smaller size remembered as its need (bonsai: 6.4 GB for 9.6), so it was
+  squeezed again; now it is not, and it moves back too. An engine that did
+  not fit was restarted every few seconds while waiting; now when something
+  frees up.
+- **On the box** (second server, real models): bonsai and gemma in turn: no
+  unloading after the first load, 79 and 91 tok/s. gemma from 32k to 131k
+  over an 83k-token conversation, cache kept, first fact recalled; bonsai to
+  64k likewise. bonsai, gemma, neutrino-2, transcription and voice together:
+  all loaded at the end; too much for two cards, so bonsai ran at 15 tok/s
+  with layers in RAM. neutrino-2: 115 tok/s on GPU0, tools, thinking,
+  122k-token prompt in 36 s. `cache_bench`: reuse unchanged (77.9%).
+  `replay.py`, which does not simulate offloading: 46 loads against 45.
+- 267 tests pass. **Still to do**: deploy; MedGemma 2 26B (not in the store
+  yet, so untested; same architecture as gemma4:26b); sallm reading
+  `context_window_max`.
+
 **Later, only if the numbers ask for it**: vLLM engine for safetensors models
-with high concurrency; MoE expert offload with ik_llama.cpp for
-`qwen4:35b-a3b`.
+with high concurrency.
 
 ## 9. Testing
 

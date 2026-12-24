@@ -199,6 +199,41 @@ and one that keeps meeting congestion is recommended for the CPU
 (`auto_demote: suggest`; `apply` moves it). On the CPU a model holds no GPU
 memory at all.
 
+**More models loaded, longer contexts.** Before any of the above, a
+mixture-of-experts model (gemma4:26b, qwen4:35b-a3b) that would push out a
+model used in the last 10 minutes goes on one GPU with just enough of its
+experts in RAM instead, slower to write but loaded beside the others; it
+moves back when there is room and nobody waits for it. Dense models are never
+split this way (they would run several times slower). Chat contexts start at
+their configured size and double when a request needs more, up to `ctx_max`
+(128k) or the model's own limit: the conversation's cache is parked and
+restored, so only the new text is read. The size lasts until the model
+unloads. `/api/show` reports `context_window` (now) and `context_window_max`
+(what it can grow to here); a client that trims its prompts to the first
+should use the second. Settings of yours win: a model with its own two-GPU
+`device`, or `--n-cpu-moe` in `extra_args`, is left as it is.
+
+```bash
+sallama scheduler offload off          # or auto (default)
+sallama scheduler ctx_max 32k          # contexts no longer grow
+sallama set gemma4:26b offload 12      # always the experts of 12 layers in RAM
+sallama set gemma4:26b ctx_max 256k
+```
+
+**Models llama-server cannot run** come as modules, each with an environment
+of its own. The first is Neutrino-2 (Fermion Research; NVIDIA, text only,
+131k context). Read its licence, accept it in the config, then install:
+
+```yaml
+modules:
+  accept_licenses: [neutrino]
+```
+```bash
+sallama module install neutrino        # a pinned version; never upgraded by itself
+sallama pull neutrino-2                # 4.9 GB; reuses ~/.fermion/models
+```
+It serves one request at a time, so that its prompt cache works.
+
 Speculative decoding is on for models that ship a draft model (gemma4:26b:
 ~1.5x faster); `sallama set <model> draft off` disables it.
 
@@ -237,9 +272,14 @@ scheduler:
   on_congestion: substitute,cpu,refuse
   breaker_threshold: 3      # failed loads in breaker_window (10m) refuse it for breaker_cooldown (60s)
   auto_demote: suggest      # off, suggest, apply
+  offload: auto             # experts in RAM rather than unload a model in use; off
+  offload_max_ram_gb: 48
+  offload_protect: 10m      # used this recently: in use
+  ctx_max: 128k             # chat contexts grow on demand up to this
 ```
 Per model, when it cannot be loaded: `substitutes: auto` (or a list),
-`cpu_fallback: true`, `on_congestion: refuse`.
+`cpu_fallback: true`, `on_congestion: refuse`. `auto` never picks a medical
+model for another, nor another for it; a list may.
 
 Chat models default to GPU0, 32k context shared by 2 slots, 8-bit KV cache;
 over 13 GB, both GPUs (more spills to RAM). Embedding models: GPU1, 8k.
