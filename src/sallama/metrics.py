@@ -101,12 +101,21 @@ def render(manager, gpus: list[dict], ram: dict) -> str:
              [({"event": e}, sc.get(e, 0)) for e in ("cpu_fallback", "oom_retry", "split_requests")])
     w.family("speech_chunks_total", "counter", "Pieces of split transcriptions.", [({}, sc.get("chunks", 0))])
 
+    # ── memory layouts (M7) ──────────────────────────────────────────────
+    if hasattr(manager, "offloaded_bytes"):
+        running = manager.running()
+        w.family("offloaded_bytes", "gauge", "Weights of loaded models that sallama keeps in RAM (experts).",
+                 [({"model": i.key}, manager.offloaded_bytes(i)) for i in running])
+        w.family("context_tokens", "gauge", "Context size of loaded models as they run now.",
+                 [({"model": i.key}, i.spec.ctx_size) for i in running if i.spec.ctx_size])
+
     # ── memory congestion (M6) ───────────────────────────────────────────
     cg = getattr(manager, "congestion", None)
     if cg is not None:
         w.family("congestion_total", "counter",
                  "Memory congestion events, by model and reason (no_room, oom_retry, oom_failed, "
-                 "load_wait_timeout, work_oom, partial_offload, thrash, evicted_for, cpu_fallback).",
+                 "load_wait_timeout, work_oom, partial_offload, thrash, evicted_for, cpu_fallback, offloaded, restored_full, "
+                 "ctx_grown, ctx_refused).",
                  [({"model": m, "reason": r}, n) for (m, r), n in sorted(cg.totals.items()) if r != "estimate"])
         w.family("estimate_error_bytes", "gauge",
                  "Measured minus estimated GPU memory of each model's last load, per GPU (positive: "

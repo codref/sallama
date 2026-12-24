@@ -575,6 +575,8 @@ def create_app(
                 "expires_at": _iso(datetime.fromtimestamp(expires, tz=timezone.utc)) if expires else None,
                 "size_vram": vram.get(loaded.engine.pid or -1, 0),
                 "context_length": loaded.spec.ctx_size,
+                # Not in Ollama's API: weights kept in RAM to spare the GPU (M7).
+                "size_ram": manager.offloaded_bytes(loaded),
             })
         return {"models": out}
 

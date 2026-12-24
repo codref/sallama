@@ -160,6 +160,8 @@ EDITABLE = [
     ("parallel", "slots (requests at once)"),
     ("keep_alive", "unload after idle, e.g. 30m; -1 = never"),
     ("priority", "class of its requests: speech, interactive, helper or batch"),
+    ("offload", "experts in RAM when memory is short: auto, off, or a number of layers"),
+    ("ctx_max", "largest context it may grow to, e.g. 128k"),
 ]
 
 def prio(p: str | None) -> Text:
@@ -457,6 +459,10 @@ class SallamaTop(App):
                 notes.append(f"{len(sess)} conv in slots, {parked.get('slots', 0)} parked ", style=T.VIOLET)
             if m.get("speech"):
                 notes.append(f"♪ {m['kind']} · {m.get('source') or ''} ", style=T.INFO)
+            if m.get("offloaded"):
+                notes.append(f"▤ {size(m['offloaded'])} in RAM ", style=T.EMBER)
+            if m.get("ctx_grown"):
+                notes.append("⤢ context grown ", style=T.OK)
             if m["pending_restart"]:
                 notes.append("⟳ settings changed", style=T.WARN)
             speech_row = bool(m.get("speech"))
@@ -614,6 +620,11 @@ class SallamaTop(App):
             ("cpu_max_gb", f"{k.get('cpu_max_gb', 0):g}", "largest model that may run on the CPU"),
             ("auto_demote", k.get("auto_demote", "-"), "congested model to the CPU: off, suggest, apply"),
             ("auto_demote_threshold", str(k.get("auto_demote_threshold", "-")), "congestion events a day before it"),
+            # memory layouts (M7)
+            ("offload", k.get("offload", "-"), "experts to RAM rather than unload a model in use: auto, off"),
+            ("offload_max_ram_gb", f"{k.get('offload_max_ram_gb', 0):g}", "most weights kept in RAM, all models"),
+            ("offload_protect", duration(k.get("offload_protect")), "used this recently: worth keeping loaded"),
+            ("ctx_max", str(k.get("ctx_max", "-")), "chat contexts grow on demand up to this"),
             ("congestion_log_days", str(k.get("congestion_log_days", "-")), "days of congestion events kept on disk"),
         ]
         knobs = self.query_one("#knobs", DataTable)

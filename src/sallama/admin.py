@@ -16,7 +16,7 @@ from pathlib import Path
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from . import __version__, config_edit
+from . import __version__, config_edit, modules
 from .config import SPEECH_KINDS, Settings, load_settings
 from .engine import EngineError
 from .gpu import gpu_status, ram_status, rss
@@ -97,7 +97,7 @@ def create_admin_app(settings: Settings, store: Store, manager: ModelManager) ->
         out = {k: getattr(own, k) for k in ("device", "ctx_size", "parallel", "keep_alive", "draft") if getattr(own, k) is not None}
         if own.extra_args:
             out["extra_args"] = own.extra_args
-        for k in ("pin", "priority"):
+        for k in ("pin", "priority", "offload", "ctx_max"):
             if getattr(own, k) is not None:
                 out[k] = getattr(own, k)
         return out
@@ -125,6 +125,8 @@ def create_admin_app(settings: Settings, store: Store, manager: ModelManager) ->
             "breaker_cooldown": sch.breaker_cooldown, "substitute_report": sch.substitute_report,
             "cpu_kinds": ",".join(sch.cpu_kinds), "cpu_max_gb": sch.cpu_max_bytes / 1e9,
             "auto_demote": sch.auto_demote, "auto_demote_threshold": sch.auto_demote_threshold,
+            "offload": sch.offload, "offload_max_ram_gb": sch.offload_max_ram_bytes / 1e9,
+            "offload_protect": sch.offload_protect, "ctx_max": sch.ctx_max,
             "default_priority": settings.default_priority,
         }
 
@@ -169,6 +171,9 @@ def create_admin_app(settings: Settings, store: Store, manager: ModelManager) ->
                 "inflight": item.inflight,
                 "slots": item.spec.parallel,
                 "ctx_size": item.spec.ctx_size,
+                "ctx_grown": manager.ctx_want.get(name, 0) >= item.spec.ctx_size > 0,
+                "cpu_moe": item.spec.cpu_moe,  # layers whose experts are in RAM
+                "offloaded": manager.offloaded_bytes(item),
                 "device": item.spec.device,
                 "gpus": on,
                 "vram": sum(g["pids"].get(pid, 0) for g in gpus) if pid else 0,
@@ -228,7 +233,10 @@ def create_admin_app(settings: Settings, store: Store, manager: ModelManager) ->
             try:
                 kind = manager.kind(m)
                 eff = settings.model_settings(name, kind)
-                eff.device = manager.spec(m).device
+                spec = manager.spec(m)
+                eff.device = spec.device
+                if modules.is_module(m):  # it has defaults of its own
+                    eff.ctx_size, eff.parallel, eff.extra_args = spec.ctx_size, spec.parallel, spec.extra_args
             except Exception as exc:  # unreadable weights: still list it
                 out.append({"name": name, "size": m.size, "kind": "?", "error": str(exc)})
                 continue
@@ -249,6 +257,8 @@ def create_admin_app(settings: Settings, store: Store, manager: ModelManager) ->
                     "device": eff.device, "ctx_size": eff.ctx_size, "parallel": eff.parallel,
                     "keep_alive": -1 if eff.pin else eff.keep_alive, "extra_args": eff.extra_args,
                     "pin": bool(eff.pin), "priority": eff.priority or settings.default_priority,
+                    "offload": eff.offload or settings.scheduler.offload,
+                    "ctx_max": eff.ctx_max or settings.scheduler.ctx_max,
                 },
                 "overrides": overrides(name),
             })

@@ -198,8 +198,8 @@ def show_info(settings, store: Store, raw_name: str) -> dict:
                                                     f"{ka / 60:g}m" if ka >= 60 else f"{ka:g}s")
     info.update({"device": spec.device or "auto", "keep_alive": keep,
                  "priority": ms.priority or settings.default_priority, "pinned": bool(ms.pin)})
-    if ms.extra_args and not speech.is_speech(model):
-        info["extra args"] = " ".join(ms.extra_args)
+    if spec.extra_args and not speech.is_speech(model):
+        info["extra args"] = " ".join(spec.extra_args)
     overrides = settings.models.get(model.name.display)
     if overrides:
         info["overrides"] = ", ".join(k for k, v in overrides.__dict__.items() if v not in (None, [], False))
@@ -273,10 +273,11 @@ def cmd_ps(args, settings) -> int:
     except OSError as exc:
         print(f"error: server not reachable at {url}: {exc}", file=sys.stderr)
         return 1
-    print(f"{'NAME':32} {'VRAM':>9} {'CONTEXT':>8}  UNTIL")
+    print(f"{'NAME':32} {'VRAM':>9} {'IN RAM':>9} {'CONTEXT':>8}  UNTIL")
     for m in models:
         ctx = m["context_length"] or "-"  # speech models have no context window
-        print(f"{m['name']:32} {_size(m['size_vram']):>9} {ctx:>8}  {m['expires_at'] or 'forever'}")
+        print(f"{m['name']:32} {_size(m['size_vram']):>9} "
+              f"{_size(m['size_ram']) if m.get('size_ram') else '-':>9} {ctx:>8}  {m['expires_at'] or 'forever'}")
     return 0
 
 
@@ -417,7 +418,7 @@ def cmd_scheduler(args, settings) -> int:
     k = client.call("GET", "/admin/scheduler")["knobs"]
     for key, value in k.items():
         if key in ("min_residency", "cooldown", "load_wait", "substitute_after", "breaker_window",
-                   "breaker_cooldown"):
+                   "breaker_cooldown", "offload_protect"):
             value = _duration(value)
         elif isinstance(value, bool):
             value = "on" if value else "off"
@@ -436,7 +437,8 @@ def cmd_scheduler(args, settings) -> int:
 _REASON_COLUMNS = (("oom_failed", "FAILED"), ("load_wait_timeout", "TIMEOUT"), ("oom_retry", "OOM"),
                    ("no_room", "NOROOM"), ("thrash", "THRASH"), ("partial_offload", "OFFLOAD"),
                    ("work_oom", "WORKOOM"), ("substituted", "SUBST"), ("cpu_fallback", "CPU"),
-                   ("refused", "REFUSED"))
+                   ("refused", "REFUSED"), ("offloaded", "TO RAM"), ("ctx_grown", "GREW"),
+                   ("ctx_refused", "TOOLONG"))
 
 
 def _gb(n) -> str:
@@ -670,10 +672,12 @@ def main(argv: list[str] | None = None) -> int:
                                    "(put -- before values starting with -). When it cannot be loaded: "
                                    "substitutes (auto, a list of models, or off), cpu_fallback (on/off), "
                                    "on_congestion (e.g. substitute,cpu,refuse). "
+                                   "Memory: offload (auto, off, or how many layers of a mixture-of-experts "
+                                   "model keep their experts in RAM), ctx_max (how far its context may grow). "
                                    "Value 'default' (or none) removes the override.")
     p.add_argument("model")
     p.add_argument("key", choices=["device", "ctx_size", "parallel", "keep_alive", "draft", "pin", "priority",
-                                   "extra_args", "substitutes", "cpu_fallback", "on_congestion"])
+                                   "extra_args", "substitutes", "cpu_fallback", "on_congestion", "offload", "ctx_max"])
     p.add_argument("value", nargs="*")
     for name, text in (("pin", "keep a model always loaded (loads it now)"),
                        ("unpin", "let a pinned model unload again")):
@@ -696,7 +700,9 @@ def main(argv: list[str] | None = None) -> int:
                                    "(substitute,cpu,refuse), substitute_after, breaker_threshold, breaker_window, "
                                    "breaker_cooldown, substitute_report (header/model), safety_adaptive, "
                                    "safety_max_gb, cpu_kinds, cpu_max_gb, auto_demote (off/suggest/apply), "
-                                   "auto_demote_threshold, congestion_log_days. Value 'default' resets one.")
+                                   "auto_demote_threshold, congestion_log_days. Memory layout: offload "
+                                   "(auto/off: experts in RAM rather than unload a model in use), "
+                                   "offload_max_ram_gb, offload_protect, ctx_max (e.g. 128k). Value 'default' resets one.")
     p.add_argument("key", nargs="?")
     p.add_argument("value", nargs="?")
     p = sub.add_parser("congestion", help="memory congestion: what ran out of room, why, what to change",

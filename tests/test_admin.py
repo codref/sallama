@@ -192,7 +192,7 @@ def test_tui_against_fake_server(env):
             await until(lambda: app.query_one("#reqs").row_count >= 0 and
                         app.query_one(TabbedContent).active == "requests", "requests tab")
             await pilot.press("4")
-            await until(lambda: app.query_one("#knobs").row_count == 24, "scheduler knobs")
+            await until(lambda: app.query_one("#knobs").row_count == 28, "scheduler knobs")
             app.query_one("#knobs").focus()
             app.query_one("#knobs").move_cursor(row=2)  # cooldown
             await pilot.press("e")
