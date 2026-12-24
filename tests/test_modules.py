@@ -188,7 +188,7 @@ def test_spec_and_estimate(pulled):
     assert (spec.kind, spec.ctx_size, spec.parallel, spec.backend) == ("completion", 131072, 1, "neutrino")
     assert spec.device == "CUDA0" and spec.slot_dir is None and not spec.own_slots and spec.draft
     need = manager.estimate(model, spec, [])
-    assert 9.9e9 < need[0] < 10.2e9
+    assert 11.3e9 < need[0] < 11.7e9  # with what long prompts will add
     assert isinstance(manager._default_engine(spec), NeutrinoServer)
     assert not manager.may_offload(model) and not manager.cpu_allowed(model)
     settings.models[NAME] = ModelSettings(ctx_size=32768, device="CUDA1", draft=False)
@@ -206,6 +206,21 @@ def test_show_and_placement(pulled):
         assert show["capabilities"] == ["completion", "tools", "thinking"]
         assert show["context_window"] == show["context_window_max"] == 131072
         assert show["details"]["family"] == "neutrino"
+
+
+def test_room_for_growth_is_kept_free(pulled):
+    settings, store, manager = pulled
+
+    async def go():
+        async with manager.use(NAME):
+            pass
+        gpus = manager._gpu_reader()
+        assert 1.4e9 < manager.outstanding_work(gpus)[0] < 1.6e9
+        free, _ = manager.free_for_decision(gpus)
+        assert free[0] < gpus[0]["total"] - gpus[0]["used"] - 1.4e9
+        await manager.shutdown()
+
+    asyncio.run(go())
 
 
 # ── engine ───────────────────────────────────────────────────────────────────

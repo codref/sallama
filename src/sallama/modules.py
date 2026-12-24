@@ -55,6 +55,9 @@ MODELS: dict[str, dict] = {
         # GPU memory before the first measurement: base + per token of context
         # (measured: 8608 MiB at 32k, 9568 at 131k).
         "vram_base": 8300 * MIB, "vram_per_token": 10240,
+        # What long prompts add to that later, per token of context (9.2 GiB
+        # after a load at 131k, 10.6 after prompts of 73k and 122k tokens).
+        "vram_growth": 11500,
         "files": [
             {"media": MT_MODEL, "repo": "FermionResearch/Neutrino-2", "name": "neutrino-2-server.weights", "size": 4795427584,
              "sha256": "6829da9862772172c0b299a882e1529d4fbdf615f32700a428912c63bdeac7be"},
@@ -201,6 +204,11 @@ def spec_for(store: Store, model: Model, ms, own) -> ModelSpec:
 def vram_guess(store: Store, model: Model, ctx: int) -> int:
     entry = MODELS.get(str(config(store, model).get("model")), {})
     return int(entry.get("vram_base") or model.size) + ctx * int(entry.get("vram_per_token") or 0)
+
+
+def vram_growth(store: Store, model: Model, ctx: int) -> int:
+    """GPU memory it may still take after loading: kept free for it."""
+    return ctx * int(MODELS.get(str(config(store, model).get("model")), {}).get("vram_growth") or 0)
 
 
 def engine_for(spec: ModelSpec, settings):

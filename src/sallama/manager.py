@@ -398,15 +398,16 @@ class ModelManager:
         """Bytes per GPU index: measured at an earlier load if possible.
         ``cap`` False: what it really needs, even beyond what a card has."""
         key = self._measure_key(spec)
+        growth = modules.vram_growth(self.store, model, spec.ctx_size) if modules.is_module(model) else 0
         measured = self.measured.get(key)
         if measured:
-            return dict(measured)
+            return {d: b + growth for d, b in measured.items()}
         if (spec.device or "").lower() == "cpu":
             return {}  # no GPU memory at all (no CUDA context either)
         if spec.kind in speech.FAMILIES:
             return {d: speech.vram_guess(self.store, model) for d in devices_of(spec.device, len(gpus) or 2)}
         if spec.backend:
-            return {d: modules.vram_guess(self.store, model, spec.ctx_size)
+            return {d: modules.vram_guess(self.store, model, spec.ctx_size) + growth
                     for d in devices_of(spec.device, len(gpus) or 2)}
         # Measured on another single GPU: the same bytes on this one. (gemma4
         # e2b/e4b keep per-layer embeddings in RAM: the formula says 7.5 GB,
@@ -461,6 +462,9 @@ class ModelManager:
             spill = self._spills(spec, loaded.model, totals) if loaded is not None else False
             self.congestion.add(key, "estimate", device=spec.device or "", need=dict(estimated), measured=used,
                                 detail="spills to RAM by design" if spill else "")
+        if used and loaded is not None and self._squeezed(engine, spec, loaded.model,
+                                                          {g["index"]: g["total"] for g in gpus}):
+            return  # what was left, not what it needs: planning with it would squeeze it again
         if used:
             self.measured[self._measure_key(spec)] = used
             await asyncio.to_thread(self._write_measured)
@@ -717,6 +721,9 @@ class ModelManager:
                     slots[i].owner, slots[i].tokens = owners[i], -1
         loaded = Loaded(model, spec, engine, self.default_keep_alive(model), time.time(),
                         auto_placed=auto, restored_tokens=restored, slots=slots)
+        if modules.is_module(model):  # it grows with long prompts: keep that free
+            loaded.work_reserved = {d: modules.vram_growth(self.store, model, spec.ctx_size)
+                                    for d in devices_of(spec.device)}
         self._loaded[key] = loaded
         if spec.ctx_size > base_ctx:
             self.congestion_event(key, "ctx_grown", device=spec.device or "",
@@ -783,16 +790,22 @@ class ModelManager:
     def _check_offload(self, key: str, engine, spec: ModelSpec, model: Model) -> None:
         """Record a load that put layers in RAM to fit (llama-server --fit),
         unless the model is larger than its cards anyway."""
-        if (spec.device or "").lower() == "cpu":
-            return  # on the CPU by choice: no layers on a GPU is the point
-        offload = getattr(engine, "offload", None)
-        layers = offload() if callable(offload) else None
-        if not layers or layers[0] >= layers[1]:
+        layers = self._squeezed(engine, spec, model, (self._decision.get(key) or {}).get("totals") or {})
+        if layers is None:
             return
-        if self._spills(spec, model, (self._decision.get(key) or {}).get("totals") or {}):
-            return  # spills by design
         self.congestion_event(key, "partial_offload", **self._decided(key),
                               detail=f"{layers[0]}/{layers[1]} layers on GPU")
+
+    def _squeezed(self, engine, spec: ModelSpec, model: Model, totals: dict[int, int]) -> tuple[int, int] | None:
+        """(layers on the GPU, layers in all) when llama-server put some in
+        RAM because memory was short, not by choice or design."""
+        if (spec.device or "").lower() == "cpu":
+            return None  # on the CPU by choice: no layers on a GPU is the point
+        offload = getattr(engine, "offload", None)
+        layers = offload() if callable(offload) else None
+        if not layers or layers[0] >= layers[1] or self._spills(spec, model, totals):
+            return None
+        return layers
 
     def _spills(self, spec: ModelSpec, model: Model, totals: dict[int, int]) -> bool:
         """Weights larger than the cards they go to: llama-server puts the
@@ -913,6 +926,13 @@ class ModelManager:
                 return option, True
         self._decision[key] = {"device": option.device or "", "need": need, "free": free, "other": other,
                                "reserved": reserved, "totals": totals, "blocked": list(choice.blocked), "at": now}
+        if not fixed and (not choice.enough or self._in_use(choice.victims, residents, now)):
+            smaller = await self._shrinkable(model, spec, gpus, free, residents)
+            if smaller is not None:
+                option, auto, victim = smaller
+                log.info("unloading %s to make room for %s; it comes back with more experts in RAM", victim, key)
+                if await self._evict_for(victim, key):
+                    return option, auto
         if early and not choice.enough and not self._freeing_soon(choice.blocked):
             log.info("%s does not fit by estimate and nothing in its way will free up; stepping down", key)
             self.congestion_event(key, "no_room", victims=[], **self._decided(key),
@@ -1104,6 +1124,27 @@ class ModelManager:
         choice = choose_victims(need, free, idle, now, priority=priority, min_residency=sch.min_residency)
         return (option, choice.victims, need) if choice.enough else None
 
+    async def _shrinkable(self, model: Model, spec: ModelSpec, gpus: list[dict], free: dict[int, int],
+                          residents: list[Resident]) -> tuple[ModelSpec, bool, str] | None:
+        """A loaded model that could have more experts in RAM and still run
+        next to this one: (placement of this one, moved, that model). Even
+        one just loaded: both stay from then on, so it is no thrashing."""
+        for r in residents:
+            item = self._loaded.get(r.name)
+            if r.pinned or r.busy or item is None or not self.may_offload(item.model):
+                continue
+            if item.spec.cpu_moe >= len(self.tensors(item.model).experts):
+                continue
+            room = {d: b + r.vram.get(d, 0) for d, b in free.items()}
+            for option, auto in self._placements(model, spec, gpus):
+                need = self.estimate(model, option, gpus)
+                if any(b > room.get(d, 0) for d, b in need.items()):
+                    continue
+                left = {d: b - need.get(d, 0) for d, b in room.items()}
+                if await self._least_offload(item.model, self.spec(item.model), gpus, left) is not None:
+                    return option, auto, r.name
+        return None
+
     async def _more_offload(self, model: Model, spec: ModelSpec) -> ModelSpec | None:
         """After an out-of-memory start: a layout for the memory free now."""
         gpus = await asyncio.to_thread(self._gpu_reader)
@@ -1121,17 +1162,23 @@ class ModelManager:
         sch, now = self.settings.scheduler, time.time()
         for key, loaded in list(self._loaded.items()):
             idle = now - loaded.last_used
-            if (not loaded.spec.cpu_moe or not loaded.auto_placed or loaded.extra_instance or loaded.inflight
-                    or loaded.waiting or now - loaded.engine.loaded_at < sch.offload_protect
+            if (loaded.extra_instance or loaded.inflight or loaded.waiting or loaded.spec.kind in speech.FAMILIES
+                    or now - loaded.engine.loaded_at < sch.offload_protect
                     or not UPGRADE_IDLE <= idle < sch.offload_protect):
                 continue
             gpus = await asyncio.to_thread(self._gpu_reader)
+            squeezed = None if loaded.spec.cpu_moe else self._squeezed(
+                loaded.engine, loaded.spec, loaded.model, {g["index"]: g["total"] for g in gpus})
+            if not squeezed and not (loaded.spec.cpu_moe and loaded.auto_placed):
+                continue
             free, _ = self.free_for_decision(gpus, exclude=key)
             for d, b in self.vram_of(loaded, gpus).items():
                 free[d] = free.get(d, 0) + b
             base = replace(self.spec(loaded.model), ctx_size=loaded.spec.ctx_size)
             full = any(all(b <= free.get(d, 0) for d, b in self.estimate(loaded.model, o, gpus).items())
                        for o, _ in self._placements(loaded.model, base, gpus))
+            if not full and squeezed:
+                continue
             if not full:
                 found = await self._least_offload(loaded.model, base, gpus, free)
                 gain = loaded.spec.cpu_moe - (found[0].cpu_moe if found else loaded.spec.cpu_moe)
@@ -1144,7 +1191,8 @@ class ModelManager:
                     if after is not None:
                         after.last_used = loaded.last_used  # upkeep, not use
                     self.congestion_event(key, "restored_full", device=after.spec.device or "" if after else "",
-                                          detail=f"experts in RAM: {loaded.spec.cpu_moe} -> "
+                                          detail=f"{squeezed[0]}/{squeezed[1]} layers were on the GPU" if squeezed
+                                          else f"experts in RAM: {loaded.spec.cpu_moe} -> "
                                                  f"{after.spec.cpu_moe if after else '?'} layers")
             except TimeoutError:
                 pass  # busy again: next time
@@ -1514,7 +1562,7 @@ class ModelManager:
                         self.congestion_event(key, "oom_retry", free_at_failure=free_now, **self._decided(key),
                                               detail="waiting for busy models: " + str(exc)[:250])
                     waited += 1
-                    await asyncio.sleep(0.5)
+                    await self._until_room(spec, priority, free_now, deadline)
                     continue
                 self.stats.load(key, time.monotonic() - started, ok=False, error=str(exc)[:300])
                 reason = "load_wait_timeout" if waitable else "oom_failed"
@@ -1526,6 +1574,20 @@ class ModelManager:
             except Exception as exc:
                 self.stats.load(spec.name, time.monotonic() - started, ok=False, error=str(exc)[:300])
                 raise
+
+    async def _until_room(self, spec: ModelSpec, priority: str, free: dict[int, int], deadline: float) -> None:
+        """Before starting an engine that did not fit again: until a model in
+        its way can go (it is unloaded), or memory was freed."""
+        while True:
+            await asyncio.sleep(0.5)
+            victim = await self._evict_one(spec, priority)
+            if victim is not None:
+                log.info("%s: unloaded %s to make room", spec.name, victim)
+                return
+            now = await self._free_now()
+            if not now or time.monotonic() >= deadline or any(
+                    now.get(d, 0) > free.get(d, 0) + SAFETY for d in devices_of(spec.device)):
+                return
 
     def _waitable(self, spec: ModelSpec) -> bool:
         """Something on these GPUs that will become evictable (busy or too new)."""

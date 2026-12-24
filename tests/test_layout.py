@@ -330,3 +330,74 @@ def test_estimate_counts_what_stays_in_ram(tmp_path):
     assert full - manager.estimate(model, manager.spec(model), gpus)[0] == 3 * mb
     part = manager.estimate(model, replace(spec, cpu_moe=3), gpus)[0]
     assert part == full - 3 * mb + 400 * 2**20
+
+
+BIG = "wide:9b"
+
+
+def test_a_model_that_can_shrink_gives_way_at_once(box):
+    """Even just loaded: it comes back smaller, and both stay."""
+    settings, manager, host, _ = box
+    settings.scheduler.min_residency = 60
+    add_model(manager.store, BIG, embedding=False)
+    host.sizes[BIG] = 9 * GB
+
+    async def go():
+        await ask(manager, DENSE)
+        assert (await ask(manager, MOE)).cpu_moe == 6  # 15 of 16 GB on GPU1
+        await ask(manager, BIG)
+        assert set(manager._loaded) == {DENSE, BIG}
+        assert (await ask(manager, MOE)).cpu_moe > 6
+        loads = len(host.engines)
+        for name in (DENSE, BIG, MOE) * 2:
+            await ask(manager, name)
+        assert set(manager._loaded) == {DENSE, BIG, MOE} and len(host.engines) == loads
+        assert "thrash" not in reasons(manager)
+
+    run(manager, go)
+
+
+def test_it_does_not_give_way_for_nothing(box):
+    """No room for both even with all its experts in RAM: usual rules."""
+    settings, manager, host, _ = box
+    settings.scheduler.min_residency = 60
+    add_model(manager.store, BIG, embedding=False)
+    host.sizes[BIG] = 15 * GB
+    host.expert_layer[MOE] = GB // 5  # 12 GB at the least
+
+    async def go():
+        await ask(manager, DENSE)
+        await ask(manager, MOE)
+        with pytest.raises(OutOfMemory):
+            await ask(manager, BIG)
+        assert set(manager._loaded) == {DENSE, MOE}
+        assert len(host.engines) <= 5  # it waited, rather than start over and over
+
+    run(manager, go)
+
+
+def test_a_squeezed_model_moves_back_and_its_size_is_not_remembered(box):
+    """llama-server put some layers in RAM because memory was short."""
+    _, manager, host, _ = box
+    host.fit = True
+    host.external[0] = host.external[1] = 8 * GB
+
+    async def go():
+        await ask(manager, DENSE)
+        item = manager._loaded[DENSE]
+        assert item.engine.offload()[0] < item.engine.offload()[1] and "partial_offload" in reasons(manager)
+        await manager._measure(DENSE, item.engine, item.spec, {0: 10 * GB})
+        assert manager.measured == {}
+        item.engine.loaded_at -= 3600
+        item.last_used = time.time() - 120
+        await manager._restore_full()
+        assert manager._loaded[DENSE] is item  # still no room
+        host.external.clear()
+        await manager._restore_full()
+        after = manager._loaded[DENSE]
+        assert after is not item and after.engine.offload() == (host.layers, host.layers)
+        assert "restored_full" in reasons(manager)
+        await manager._measure(DENSE, after.engine, after.spec, {0: 10 * GB})
+        assert list(manager.measured.values()) == [{0: 10 * GB}]
+
+    run(manager, go)
