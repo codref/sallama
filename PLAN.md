@@ -1279,7 +1279,7 @@ Exit:
   `deploy/check.sh`, and confirm llama-server starts with `--device none`
   and no CUDA context.
 
-**M7 — Memory layouts, growing contexts, engine modules (2026-12-24): built, not deployed.**
+**M7 — Memory layouts, growing contexts, engine modules (2026-12-24): deployed 2026-12-24.**
 
 Why: bonsai-2:27b and gemma4:26b had unloaded each other 31 times (15
 `thrash`, 18 `oom_retry`), and 32k of context is often too little.
@@ -1321,7 +1321,7 @@ Why: bonsai-2:27b and gemma4:26b had unloaded each other 31 times (15
   with layers in RAM. neutrino-2: 115 tok/s on GPU0, tools, thinking,
   122k-token prompt in 36 s. `cache_bench`: reuse unchanged (77.9%).
   `replay.py`, which does not simulate offloading: 46 loads against 45.
-- 267 tests pass. **Still to do**: deploy; MedGemma 2 26B (not in the store
+- 267 tests pass; `deploy/check.sh` 14 of 14 after the restart. **Still to do**: MedGemma 2 26B (not in the store
   yet, so untested; same architecture as gemma4:26b); sallm reading
   `context_window_max`.
 
