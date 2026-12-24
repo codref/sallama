@@ -1325,6 +1325,156 @@ Why: bonsai-2:27b and gemma4:26b had unloaded each other 31 times (15
   yet, so untested; same architecture as gemma4:26b); sallm reading
   `context_window_max`.
 
+**M8 — Self-tuning from our own logs (planned 2026-12-24; phase 1 built, not deployed)**
+
+Measured from the logs of 2026-12-12 to 24 (the first two days include
+tests; nearly all of it predates M7, so thrash and repeated engine starts are
+left out here: M7 is meant to have fixed them).
+
+| Where the time goes | Measured | Lever |
+|---|---|---|
+| Writing tokens: 81% of LLM engine time (19,100 s against 4,400 s reading prompts) | bonsai-2:27b writes 69 tok/s alone and 65 per slot with two busy, so two slots give ~1.9x. On 12-24, 8 of 56 requests queued, 172 s in all | more slots when requests queue; speculative decoding without a draft model |
+| Long prompts on bonsai-2:27b | 522 prompts of 8k+ tokens took 2,419 s to read; 44% reused, and over half of them reused less than a quarter | unknown until we log why (new text, or a cache lost) |
+| Parking for another conversation | 1,388 saves, 223 came back (11% from 12-14 on). Up to 450 MB each, 0.15-0.45 s, and the other slot slows down meanwhile | park only when a return is likely |
+| Speech memory estimate | 126 s of audio on parakeet: 5.0 GB predicted; 300 s: 11.9 GB. A straight line through the same samples says 0.3 and 0.6 GB (they stop at 13 s, so the truth is in between) | fit a fixed part plus a slope, not the worst ratio |
+| Reloads | 1.5 s (bonsai) and 3.3 s (gemma4:26b) from page cache | little to gain: no demand forecasting for now |
+
+Defects found on the way (small, fix first):
+- **A pin leaks to extra instances.** `use()` sets keep_alive to -1 for any
+  instance of a pinned model, so `tts/kokoro@cpu` never unloads: 8.8 GB of RAM
+  held on 12-24. `is_pinned` already says pins hold the default instance only.
+- **`work_need` inflates itself.** After an out-of-memory, `audio.run` records
+  its own estimate, margin included, as if measured; the next one adds the
+  margin again (diarization: 22.1 then 27.7 GB, on 16 GB cards). And one short
+  clip sets the ratio for all lengths (90 MB for 2.8 s). Requests with device
+  `auto` would be sent to the CPU for it. Today parakeet's go there because
+  the client asks (`cpu`): 27x real time, against 138-177x in the few long
+  GPU runs we have.
+- `server.log` is 27.9 MB, 95% of it access lines, mostly the TUI's polls, and
+  is never rotated.
+
+Why no learning today: requests live 15 minutes in memory (`stats.py`) and
+`/metrics` keeps totals, not cases. Nothing can be fitted or replayed.
+
+Phases:
+1. **Defects above, and a request log.** SQLite in the data dir: requests
+   (model, client, class, tokens, reused, wait, slots busy, speed), loads,
+   parks and whether each came back, speech memory. No text: salted hashes of
+   the prompt's blocks (1,024 characters, ~300 tokens), which tell new text
+   from a lost cache. 90 days.
+2. **Estimators** (`learn.py`, plain Python, no LLM, no numpy). Each has a
+   fallback to today's rule below a minimum of samples:
+   - parking: return rate per model, size and client (Beta counts that fade);
+     park when rate × time saved > time to save;
+   - speech memory: fixed part + slope per model, high quantile; an
+     out-of-memory is a lower bound, not a sample;
+   - reading and writing speed per layout, for eviction scores (replaces the
+     fixed `PREFILL_S_PER_TOKEN`).
+3. **Slots that follow the queue.** 2 to 4 for models whose measured speed
+   scales; changed only when idle, kept only if tokens/s in all went up.
+   Try `--spec-type ngram-mod` on bonsai (the engine has it; untested on this
+   architecture).
+4. **Offline tuner.** Replay the request log through the simulator
+   (`bench/replay.py`, extended to parking, contexts and M7 layouts) and search
+   the scheduler knobs nightly on the CPU, at idle. Fit on older days, judge on
+   the latest.
+
+Safety: `self_tune: off | suggest | apply`, default `suggest`, like
+`auto_demote`. A change is logged with what it was expected to gain, checked
+against what it did, and undone if worse. Pins and values set by hand win.
+
+Backtest of the parking rule, on the real sequence of parks (net seconds over
+the 12 days, by the time a save takes):
+
+| Rule | 0.15 s | 0.20 s | 0.40 s |
+|---|---|---|---|
+| today (512+ tokens) | +242 | +172 | -105 |
+| fixed 3,000+ tokens | +239 | +210 | +93 |
+| learned return rate | +365 | +345 | +263 |
+| perfect foresight | +416 | +405 | +369 |
+
+So it learns well but is worth minutes, not hours: slots and long prompts
+(phases 1 and 3) are where the large gains can be.
+
+Exit: 450+ requests logged with a cause for every prompt read again; bonsai
+tokens/s in all up 30% when requests queue; speech memory within 30% of
+measured at 30, 120 and 300 s; no setting changed without a record.
+
+**M8 progress (2026-12-24): phase 1 built, not deployed.**
+- Pins: an extra instance (`name@cpu`, `name@CUDA0`) of a pinned model now
+  has the model's own keep_alive and unloads when idle.
+- Speech memory (`fit_work`): a fixed part plus a slope, raised to cover every
+  measurement; beyond the longest one, in proportion to it. An out-of-memory
+  is stored as a lower bound (7 days, dropped when longer audio fits in
+  less), and stored "measurements" larger than any card are discarded.
+  Measured on GPU1 against what the samples up to 13 s predicted: parakeet at
+  30 s 0.24 GB (0.32 predicted; 1.19 before), 120 s 0.90 (1.27; 4.76), 300 s
+  3.94 (3.17; 11.91). At 300 s it is 20% low, since memory grows faster than
+  the audio: one long request corrects it, and an out-of-memory moves on to
+  the next device as before.
+- `server.log`: 5 files of 10 MB; successful admin GETs are left out
+  (uvicorn's `access_log=False` did not do it: the logger is shared).
+- Request log (`reqlog.py`, `home/requests.db`, mode 600): requests, loads,
+  unloads, parked caches and how each ended, speech memory. Written by its own
+  thread from server start; `request_log_days` (90; 0 stops recording).
+  `sallama history [MODEL] [--since 24h] [--json]`, `/admin/history`: time
+  reading and writing, tokens read again by cause (`reload`, `slot_taken`,
+  `other_conversation`, `engine`), speed by slots busy, parks by outcome.
+- Checked on a second server with real models: reuse, parking, restoring and
+  a reload recorded as they happened, and a shared start that was read again
+  got its cause. 285 tests pass.
+- Next: deploy, then a few days of real use before phase 2.
+
+**M9 — Model watch (planned 2026-12-24, not started)**
+
+Once a day: is there a model that would serve us better than one we use?
+Tried the sources on 12-24, all without a login:
+
+| Source | Gives | Limits |
+|---|---|---|
+| `registry.ollama.ai` manifests | a newer build under a tag we have (digest differs) | all 9 checked were current |
+| `/api/datasets?filter=benchmark:official`, `/api/datasets/{id}/leaderboard` | 50 official benchmarks, scores with model size | GPQA and SWE-bench Verified: 222 rows, none verified; GPQA's first is an unknown model claiming 100% |
+| `/api/models/{id}?expand[]=evalResults` | one model's scores | not a documented REST path (documented for the Python client) |
+| `lmarena-ai/leaderboard-dataset` | human votes with error margins, updated daily (434 text models, 233 open) | chat taste; few small models |
+| `/api/models?filter=gguf&sort=trendingScore` | new GGUFs, architecture, context, licence, base model | popularity, many "uncensored" copies |
+| `mteb/results`, `hf-audio/open-asr-leaderboard` | embeddings, speech-to-text | to be read in phase 2 |
+
+HF calls its eval results "a work in progress feature": each source is an
+adapter that may fail alone, and the page says how old its data is.
+
+Pipeline (`watch.py`, in the server; daily with a random offset, cached with
+ETags; `sallama watch run` by hand):
+1. **What we use**: from the M8 request log: share of requests, tasks (tools,
+   images, long context, embeddings, speech), speed, memory.
+2. **Gates**: the engine knows the architecture (`muse-glimmer` yes,
+   `nemochonk` no, on the current build; otherwise "needs an engine update"),
+   a quant fits these cards at a useful speed (`estimate_vram`, M7 layouts),
+   context, tools and vision not lost, licence.
+3. **Score** against the model in use, only on benchmarks both have. One
+   self-reported score never alerts: two independent sources, or Arena with
+   margins that do not overlap. Copies and fine-tunes count as their base.
+   The base is often missing from a GGUF (bonsai-2, qwen4, gemma4 e4b have
+   none), so a small hand-kept `watch.models` map completes it.
+4. **Trial** (asked for, never automatic): pull it, run it on the idle GPU at
+   `batch`, compare speed, memory and answers on our own prompts. Those need
+   an opt-in sample of real requests, kept on this machine.
+5. **Tell**: `sallama watch`, a TUI tab, `/admin/watch`, a metric. Levels:
+   update of a tag we have; better at the same size; worth a look. Each says
+   why, the size on our cards, and the command to pull. `dismiss` silences a
+   model until its next version. Embedding models carry a warning: a new one
+   means computing every stored vector again.
+
+Privacy: only public lists are fetched and matched here, without a token or
+our model names, except tag checks, which ask Ollama's registry about the tags
+we have, as `pull` does. `watch: off` stops it all. Nothing is ever pulled or
+replaced by itself.
+
+Phases: (1) tag updates, gates, Arena and HF benchmarks, CLI; (2) embeddings,
+speech, TUI, metric; (3) trials. Phase 1 needs nothing from M8.
+
+Exit: a week of daily runs with no failed day unnoticed and no alert on a
+single self-reported score; one trial ending in a switch or a reasoned no.
+
 **Later, only if the numbers ask for it**: vLLM engine for safetensors models
 with high concurrency.
 

@@ -107,6 +107,7 @@ class RequestInfo:
     needs: dict = field(default_factory=dict)
     no_substitute: bool = False  # X-Sallama-No-Substitute
     num_ctx: int = 0  # Ollama's option: the context the client would like
+    served: object = None  # reqlog.Served: where it ran, for the request log
 
     @property
     def label(self) -> str:

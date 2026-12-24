@@ -171,6 +171,18 @@ uv run sallama congestion apply qwen3-embedding:0.6b   # move it to the CPU, as 
 uv run sallama config
 ```
 
+**Where the time goes.** `sallama history` reads the request log: per model,
+the time spent reading prompts and writing, prompt text that had to be read
+again and why (the model was reloaded, another conversation took its slot,
+...), speed by number of busy slots, and how many parked caches came back. It
+is kept 90 days in `~/.local/share/sallama/requests.db`, without any text:
+only salted hashes, counts and timings (`sallama scheduler request_log_days 0`
+stops it).
+
+```bash
+sallama history --since 168h
+```
+
 **Scheduling.** Each request gets a class: `speech` > `interactive` > `helper`
 > `batch`, from the `X-Sallama-Priority` header, else the first matching rule
 on the client (`X-Sallama-Client` header, address, user agent), else a rule or

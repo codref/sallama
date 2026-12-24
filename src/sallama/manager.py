@@ -47,6 +47,7 @@ from .cooldown import Parking, resident_fraction, warm
 from .engine import LlamaServer, ModelSpec, ModelUnavailable, OutOfMemory
 from .gpu import gpu_status, ram_status
 from .layout import OFFLOAD_STEP, UPGRADE_SHARE, context_step, least_offload
+from .reqlog import RequestLog, Served
 from .scheduler import (
     PriorityGate, Resident, choose_victims, classify, current_request, devices_of, estimate_vram,
     eviction_score, flag, rank,
@@ -65,7 +66,8 @@ PREFILL_S_PER_TOKEN = 0.0002  # rebuilding a lost prompt cache (gemma4:26b: 28k 
 DISK_BYTES_S = 2.5e9  # reading weights that left the page cache
 SPILL_SHARE = 0.8  # of a card, for a model that spills to RAM anyway
 WORK_SAMPLES = 20  # speech: recent (seconds, bytes) kept per model
-WORK_MARGIN = 1.25  # speech: on top of the largest measured bytes per second
+WORK_MARGIN = 1.25  # speech: on top of what the measurements say
+WORK_BOUND_AGE = 7 * 86400  # speech: how long an out-of-memory counts as "needs more than this"
 
 
 PROBE_WAIT = 10.0  # seconds a half-open probe waits for busy models (at most load_wait)
@@ -102,6 +104,28 @@ class NoRoom(OutOfMemory):
         super().__init__(message)
         self.reason, self.failed = reason, failed
         self.congestion_recorded = True
+
+
+def fit_work(samples: list[tuple[float, float]], seconds: float) -> float | None:
+    """Speech working memory for ``seconds`` of audio: a fixed part plus so
+    much a second, fitted to the measurements and raised to cover them all.
+    (One rate for all lengths, as before, took the fixed part of the shortest
+    clip for a rate: 12 GB for 5 minutes on parakeet.) Beyond the longest
+    measurement it grows in proportion: more than the line says, since
+    attention grows faster than the audio."""
+    if not samples:
+        return None
+    n = len(samples)
+    mean_s, mean_b = sum(s for s, _ in samples) / n, sum(b for _, b in samples) / n
+    spread = sum((s - mean_s) ** 2 for s, _ in samples)
+    slope = max(0.0, sum((s - mean_s) * (b - mean_b) for s, b in samples) / spread) if spread else 0.0
+    fixed = max(b - slope * s for s, b in samples)  # at or above every measurement
+    if fixed < 0:
+        fixed, slope = 0.0, max(b / s for s, b in samples)
+    longest = max(s for s, _ in samples)
+    if seconds <= longest:
+        return fixed + slope * seconds
+    return (fixed + slope * longest) * seconds / longest
 
 
 def instance_key(name: str, placement: str | None) -> str:
@@ -239,6 +263,10 @@ class ModelManager:
         self.stats = Stats()
         self.started_at = time.time()
         self.parking = Parking(settings.scheduler.park_dir, settings.home / "parked")
+        # What the server learns from (M8); written from start() on.
+        self.reqlog = RequestLog(settings.home / "requests.db", settings.scheduler.request_log_days)
+        self.stats.sink = self._log_event
+        self.parking.observer = self.reqlog
         self._measured_path = settings.home / "measured.json"
         self.measured: dict[str, dict[int, int]] = self._read_measured()
         self._work_path = settings.home / "speech-work.json"
@@ -473,7 +501,8 @@ class ModelManager:
     def _read_work(self) -> dict[str, list[list[float]]]:
         try:
             raw = json.loads(self._work_path.read_text())
-            return {str(k): [[float(a), float(b)] for a, b in v][-WORK_SAMPLES:] for k, v in raw.items()}
+            return {str(k): [[float(x) for x in item] for item in v if len(item) in (2, 3)][-WORK_SAMPLES:]
+                    for k, v in raw.items()}
         except (OSError, ValueError, TypeError, AttributeError):
             return {}
 
@@ -486,26 +515,46 @@ class ModelManager:
         except OSError as exc:
             log.warning("cannot save speech work memory: %s", exc)
 
-    def record_work(self, name: str, seconds: float, work_bytes: int) -> None:
-        """GPU memory one speech request took beyond the weights (peak), for ``seconds`` of audio."""
+    def record_work(self, name: str, seconds: float, work_bytes: int, *, oom: bool = False,
+                    device: str = "") -> None:
+        """GPU memory one speech request took beyond the weights (peak), for
+        ``seconds`` of audio. ``oom``: it ran out of memory, so it needs more
+        than ``work_bytes``: a lower bound, kept apart from measurements
+        (as [seconds, bytes, when])."""
         if seconds <= 0 or work_bytes <= 0:
             return
+        self.reqlog.speech(name, device, seconds, work_bytes, oom)
         samples = self.work.setdefault(name, [])
-        samples.append([round(seconds, 2), int(work_bytes)])
+        if oom:
+            samples.append([round(seconds, 2), int(work_bytes), round(time.time())])
+        else:
+            # Longer audio in less memory: that out-of-memory had another cause.
+            samples[:] = [x for x in samples if len(x) == 2 or x[0] > seconds or x[1] < work_bytes]
+            samples.append([round(seconds, 2), int(work_bytes)])
         del samples[:-WORK_SAMPLES]
         self._write_work()
 
+    def _drop_impossible_work(self, name: str, gpus: list[dict]) -> None:
+        """Measurements larger than any card here are not measurements: before
+        2026-12-24 an out-of-memory was recorded as one, growing each time."""
+        most = max((g["total"] for g in gpus), default=0)
+        samples = self.work.get(name)
+        if most and samples and any(len(x) == 2 and x[1] > most for x in samples):
+            samples[:] = [x for x in samples if len(x) == 3 or x[1] <= most]
+            self._write_work()
+
     def work_need(self, name: str, seconds: float) -> int | None:
         """Bytes a request of ``seconds`` will need on the GPU beyond the
-        weights: the largest bytes per second seen (plus a margin), never
-        less than what a request at least as long took. None before any
-        measurement."""
+        weights. None before any measurement (or failure as short as this)."""
         samples = self.work.get(name)
         if not samples or seconds <= 0:
             return None
-        rate = max(b / max(s, 1.0) for s, b in samples)
-        floor = max((b for s, b in samples if s <= seconds), default=0)
-        return int(max(rate * seconds * WORK_MARGIN, floor))
+        since = time.time() - WORK_BOUND_AGE
+        floor = max((x[1] + 1 for x in samples if len(x) == 3 and x[0] <= seconds and x[2] >= since), default=0)
+        need = fit_work([(x[0], x[1]) for x in samples if len(x) == 2], seconds)
+        if need is None:
+            return int(floor) or None
+        return int(max(need * WORK_MARGIN, floor))
 
     def speech_device_of(self, model: Model) -> str | None:
         """Where the default instance runs (or would run)."""
@@ -539,6 +588,7 @@ class ModelManager:
         def placement_of(i: int) -> str | None:
             return self._instance_placement(model, f"CUDA{i}")
 
+        self._drop_impossible_work(name, gpus)
         tail = [None] if default_is_cpu and cpu_ok else (["cpu"] if cpu_ok else [])
         need = self.work_need(name, seconds)
         if only_fitting:
@@ -613,8 +663,15 @@ class ModelManager:
         return None
 
     # ── lifecycle ────────────────────────────────────────────────────────
+    def _log_event(self, event) -> None:
+        try:
+            self.reqlog.event(event, current_request.get())
+        except Exception:  # never the request's problem
+            log.exception("request log: event lost")
+
     def start(self) -> None:
         if self._reaper is None:
+            self.reqlog.open()
             self._reaper = asyncio.create_task(self._reap_loop())
             self._spawn(self._load_pins())
 
@@ -633,13 +690,17 @@ class ModelManager:
             task.cancel()
         for key in list(self._loaded):
             await self.unload(key, "shutdown")  # parks chat caches: they survive a restart
+        await asyncio.to_thread(self.reqlog.close)
 
     def running(self) -> list[Loaded]:
         return [l for l in self._loaded.values() if l.engine.alive]
 
-    def default_keep_alive(self, model: Model) -> float:
+    def default_keep_alive(self, model: Model, extra: bool = False) -> float:
+        """``extra``: for an instance on another placement (``name@cpu``). A
+        pin holds the default instance only (``is_pinned``), so extra ones
+        unload when idle."""
         ms = self.model_settings(model)
-        if ms.pin:
+        if ms.pin and not extra:
             return -1.0
         return ms.keep_alive if ms.keep_alive is not None else self.settings.keep_alive
 
@@ -719,7 +780,7 @@ class ModelManager:
             for i in owners:
                 if i < len(slots):
                     slots[i].owner, slots[i].tokens = owners[i], -1
-        loaded = Loaded(model, spec, engine, self.default_keep_alive(model), time.time(),
+        loaded = Loaded(model, spec, engine, self.default_keep_alive(model, placement is not None), time.time(),
                         auto_placed=auto, restored_tokens=restored, slots=slots)
         if modules.is_module(model):  # it grows with long prompts: keep that free
             loaded.work_reserved = {d: modules.vram_growth(self.store, model, spec.ctx_size)
@@ -1635,7 +1696,8 @@ class ModelManager:
             )
         if info is not None:
             info.priority = priority
-        ka = -1.0 if ms.pin else parse_keep_alive(keep_alive, self.default_keep_alive(model))
+        extra = placement is not None
+        ka = -1.0 if ms.pin and not extra else parse_keep_alive(keep_alive, self.default_keep_alive(model, extra))
         since = time.time()
         self.activity[key].hit(since, priority)
         ticket = (since, priority)
@@ -1678,6 +1740,9 @@ class ModelManager:
         wait_s = time.time() - since
         if info is not None:
             info.wait_s = wait_s
+            info.served = Served(
+                key, getattr(loaded.engine, "loaded_at", 0.0) or 0.0, loaded.inflight, loaded.spec.parallel,
+                len(self._pending[key]), loaded.spec.ctx_size, loaded.spec.cpu_moe, loaded.spec.device or "")
         lease = Lease(loaded, priority, wait_s)
         try:
             if session is not None and loaded.slots:
@@ -1814,7 +1879,7 @@ class ModelManager:
             self.reset_breaker(instance_key(model.name.display, placement))
         async with self._locks[instance_key(model.name.display, placement)]:
             loaded = await self._ensure_loaded(model, priority, placement)
-            loaded.keep_alive = self.default_keep_alive(model)
+            loaded.keep_alive = self.default_keep_alive(model, placement is not None)
             loaded.last_used = time.time()
             return loaded
 
@@ -1982,6 +2047,9 @@ class ModelManager:
                     log.exception("moving a model back to the GPU failed")
             if tick % 6 == 1:
                 self.congestion.keep_days = self.settings.scheduler.congestion_log_days
+                self.reqlog.keep_days = self.settings.scheduler.request_log_days
+                self.reqlog.open()  # if it was turned on since
+                self.reqlog.prune()
                 try:
                     await self._cooldown_tick()
                 except Exception:

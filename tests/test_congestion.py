@@ -1101,7 +1101,7 @@ def test_tui_congestion_tab(box, monkeypatch):
             await until(lambda: settings.models.get("small:1b") is not None
                         and settings.models["small:1b"].device == "cpu", "moved to the CPU")
             await pilot.press("4")
-            await until(lambda: app.query_one("#knobs").row_count == 28, "knobs with congestion rows")
+            await until(lambda: app.query_one("#knobs").row_count == 29, "knobs with congestion rows")
 
     asyncio.run(go())
     assert only(manager, "demoted_cpu").detail == "by admin: device cpu, pin on"

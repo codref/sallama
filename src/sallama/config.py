@@ -218,6 +218,9 @@ class SchedulerSettings:
     load_wait: float = 60.0
     # Days of memory-congestion events kept on disk (congestion.py).
     congestion_log_days: int = 14
+    # Days of the request log (reqlog.py: no text, only hashes); 0 stops
+    # recording and leaves what is there.
+    request_log_days: int = 90
     # Keep free per GPU, beyond the estimate, what recent estimates missed
     # by (90th percentile), from 256 MB up to safety_max_bytes.
     safety_adaptive: bool = True
@@ -266,7 +269,7 @@ SCHEDULER_KEYS = {
     "min_residency": "duration", "cooldown": "duration", "parking": "bool", "park_ram_gb": "gb",
     "page_cache_gb": "gb", "ram_reserve_gb": "gb", "move_to_fit": "bool", "load_wait": "duration",
     "affinity": "bool", "park_min_tokens": "int", "default_priority": "priority",
-    "congestion_log_days": "int", "safety_adaptive": "bool", "safety_max_gb": "gb",
+    "congestion_log_days": "int", "request_log_days": "int", "safety_adaptive": "bool", "safety_max_gb": "gb",
     "on_congestion": "ladder", "substitute_after": "duration", "breaker_threshold": "int",
     "breaker_window": "duration", "breaker_cooldown": "duration", "substitute_report": "report",
     "cpu_kinds": "kinds", "cpu_max_gb": "gb", "auto_demote": "demote", "auto_demote_threshold": "int",
@@ -512,7 +515,8 @@ def _scheduler_settings(raw: dict | None) -> SchedulerSettings:
         if str(raw["substitute_report"]).lower() not in SUBSTITUTE_REPORTS:
             raise ValueError(f"substitute_report must be one of: {', '.join(SUBSTITUTE_REPORTS)}")
         s.substitute_report = str(raw["substitute_report"]).lower()
-    for key in ("park_min_tokens", "congestion_log_days", "breaker_threshold", "auto_demote_threshold"):
+    for key in ("park_min_tokens", "congestion_log_days", "request_log_days", "breaker_threshold",
+                "auto_demote_threshold"):
         if raw.get(key) is not None:
             setattr(s, key, int(raw[key]))
     for key in ("park_ram", "page_cache", "ram_reserve", "safety_max", "cpu_max", "offload_max_ram"):

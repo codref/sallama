@@ -58,6 +58,25 @@ def _claim_socket(path) -> None:
     raise SystemExit(f"error: another sallama is running (admin socket {path})")
 
 
+def _not_admin_poll(record: logging.LogRecord) -> bool:
+    """False for an admin request that went well: `sallama top` makes one a
+    second. (The admin server's ``access_log=False`` is not enough: uvicorn
+    logs whenever the access logger has a handler, and it is shared.)"""
+    args = record.args  # client, method, path, HTTP version, status
+    if record.name != "uvicorn.access" or not isinstance(args, tuple) or len(args) != 5:
+        return True
+    return not (args[1] == "GET" and str(args[2]).startswith("/admin/") and int(args[4]) < 400)
+
+
+def server_log(path) -> logging.Handler:
+    """server.log, at most 5 files of 10 MB."""
+    from logging.handlers import RotatingFileHandler
+
+    handler = RotatingFileHandler(path, maxBytes=10 * 10**6, backupCount=4)
+    handler.addFilter(_not_admin_poll)
+    return handler
+
+
 def cmd_serve(args, settings) -> int:
     import os
 
@@ -75,7 +94,7 @@ def cmd_serve(args, settings) -> int:
     logging.basicConfig(level=logging.INFO, format=fmt)
     logging.getLogger("httpx").setLevel(logging.WARNING)  # engine health polls
     settings.logs_dir.mkdir(parents=True, exist_ok=True)
-    file_log = logging.FileHandler(settings.logs_dir / "server.log")
+    file_log = server_log(settings.logs_dir / "server.log")
     file_log.setFormatter(logging.Formatter(fmt))
 
     store = Store(settings.models_dir)
@@ -499,6 +518,48 @@ def cmd_congestion(args, settings) -> int:
     return 0
 
 
+_CAUSE_TEXT = {"reload": "the model had been unloaded", "slot_taken": "another conversation took its slot",
+               "other_conversation": "read in another conversation", "engine": "in its slot, but not reused"}
+
+
+def cmd_history(args, settings) -> int:
+    """The request log (M8): where the time went, and what was read twice."""
+    from .config import parse_keep_alive
+
+    since = parse_keep_alive(args.since, 86400) if args.since else 86400
+    params = {"since": since} | ({"model": args.model} if args.model else {})
+    r = AdminClient(settings).call("GET", "/admin/history", params=params)
+    if args.json:
+        print(json.dumps(r, indent=1))
+        return 0
+    state = f"kept {r['keep_days']} days" if r["on"] else "off"
+    print(f"request log ({state}), last {_duration(since)}")
+    if r.get("dropped"):
+        print(f"{r['dropped']} rows could not be written")
+    if not r["models"]:
+        print("nothing recorded")
+        return 0
+    width = max(len(m["model"]) for m in r["models"]) + 2
+    print("MODEL".ljust(width) + "REQUESTS  FAILED  WAITED  WAIT S  LOADS  READ TOK  READ S   AGAIN  WRITTEN  WRITE S")
+    for m in r["models"]:
+        again = sum(c["tokens"] for c in m["again"].values())
+        share = f"{100 * again / m['read_tokens']:.0f}%" if m["read_tokens"] else "-"
+        print(f"{m['model']:<{width}}{m['requests']:>8}{m['failed']:>8}{m['waited']:>8}{m['wait_s']:>8.0f}"
+              f"{m['loads']:>7}{m['read_tokens']:>10}{m['prompt_s']:>8.0f}{share:>8}{m['gen_tokens']:>9}"
+              f"{m['gen_s']:>9.0f}")
+    for m in r["models"]:
+        for cause, c in sorted(m["again"].items(), key=lambda kv: -kv[1]["tokens"]):
+            print(f"  {m['model']}: {c['tokens']} tokens read again in {c['requests']} requests: "
+                  f"{_CAUSE_TEXT.get(cause, cause)}")
+        if len(m["speed"]) > 1:
+            print(f"  {m['model']}: tok/s per request by slots busy: "
+                  + ", ".join(f"{n}: {v:.0f}" for n, v in sorted(m["speed"].items(), key=lambda kv: int(kv[0]))))
+        if m["parks"]:
+            print(f"  {m['model']}: parked {sum(m['parks'].values())} caches in {m['park_s']:.0f} s: "
+                  + ", ".join(f"{n} {k}" for k, n in sorted(m["parks"].items(), key=lambda kv: -kv[1])))
+    return 0
+
+
 def cmd_config(args, settings) -> int:
     client = AdminClient(settings)
     if args.action == "reload":
@@ -700,7 +761,7 @@ def main(argv: list[str] | None = None) -> int:
                                    "(substitute,cpu,refuse), substitute_after, breaker_threshold, breaker_window, "
                                    "breaker_cooldown, substitute_report (header/model), safety_adaptive, "
                                    "safety_max_gb, cpu_kinds, cpu_max_gb, auto_demote (off/suggest/apply), "
-                                   "auto_demote_threshold, congestion_log_days. Memory layout: offload "
+                                   "auto_demote_threshold, congestion_log_days, request_log_days. Memory layout: offload "
                                    "(auto/off: experts in RAM rather than unload a model in use), "
                                    "offload_max_ram_gb, offload_protect, ctx_max (e.g. 128k). Value 'default' resets one.")
     p.add_argument("key", nargs="?")
@@ -713,6 +774,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("model", nargs="?")
     p.add_argument("--since", default="24h", help="window, e.g. 1h, 30m (default 24h)")
     p.add_argument("--events", type=int, default=10, help="recent events to list (0: none)")
+    p = sub.add_parser("history", help="request log: where the time went, what was read twice and why")
+    p.add_argument("model", nargs="?")
+    p.add_argument("--since", default="24h", help="window, e.g. 1h, 720h (default 24h)")
+    p.add_argument("--json", action="store_true")
     p = sub.add_parser("config", help="show the config, or reload it after a hand edit")
     p.add_argument("action", nargs="?", choices=["show", "reload"], default="show")
     sub.add_parser("top", help="terminal UI: monitor and manage")
@@ -736,7 +801,7 @@ def main(argv: list[str] | None = None) -> int:
         "serve": cmd_serve, "pull": cmd_pull, "show": cmd_show, "list": cmd_list, "rm": cmd_rm, "ps": cmd_ps,
         "load": cmd_load, "unload": cmd_unload, "reload": cmd_reload, "set": cmd_set,
         "pin": cmd_pin, "unpin": cmd_pin, "priority": cmd_priority, "scheduler": cmd_scheduler,
-        "congestion": cmd_congestion,
+        "congestion": cmd_congestion, "history": cmd_history,
         "config": cmd_config, "top": cmd_top, "engine": cmd_engine, "module": cmd_module, "import-ollama": cmd_import,
     }
     return handler[args.command](args, settings)

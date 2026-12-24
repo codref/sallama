@@ -218,9 +218,10 @@ def add_routes(app: FastAPI, settings: Settings, store: Store, manager: ModelMan
                         f"{seconds:.0f} s of audio: " if seconds else "") + str(exc)[:250])
                 if seconds > 0 and where.lower() != "cpu":
                     # It needed more than this GPU had free (at least what
-                    # PyTorch tried to allocate): learn that much.
-                    floor = max(manager.work_need(name, seconds) or 0, await free_on(where), tried_bytes(str(exc)))
-                    manager.record_work(name, seconds, floor + 1)
+                    # PyTorch tried to allocate): learn that much, and not
+                    # our own estimate, which would grow with every failure.
+                    floor = max(await free_on(where), tried_bytes(str(exc)))
+                    manager.record_work(name, seconds, floor, oom=True, device=where)
                     # Rank what is left again with what this taught (a GPU
                     # too small for it now comes after the CPU).
                     options = [o for o in await manager.speech_options(model, seconds, requested) if o not in tried]
@@ -233,7 +234,7 @@ def add_routes(app: FastAPI, settings: Settings, store: Store, manager: ModelMan
                 manager.stats.request(key, ok=False, error=str(exc)[:300], seconds=time.monotonic() - started)
                 raise
             if work is not None and secs > 0 and where.lower() != "cpu":
-                manager.record_work(name, secs, work)
+                manager.record_work(name, secs, work, device=where)
             if where.lower() == "cpu" and requested != "cpu":
                 counters["cpu_fallback"] += 1
                 if (manager.speech_device_of(model) or "").lower() != "cpu":  # not configured to: no GPU room

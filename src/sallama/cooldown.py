@@ -84,6 +84,7 @@ class Parking:
         self.ram_dir = ram_dir
         self.disk_dir = disk_dir
         self.entries: dict[str, Parked] = {}
+        self.observer = None  # reqlog.RequestLog: told of each parked cache and how it ended
         self._scan()
 
     def slot_dir(self, model: str, fingerprint: str) -> Path:
@@ -177,7 +178,9 @@ class Parking:
         entry = self.entries.get(model)
         return [s.session for s in entry.slots if s.session] if entry else []
 
-    def _drop(self, entry: Parked, ps: ParkedSlot, *, write: bool = True) -> None:
+    def _drop(self, entry: Parked, ps: ParkedSlot, outcome: str, *, write: bool = True) -> None:
+        if self.observer is not None:
+            self.observer.park_ended(entry.model, ps.file, outcome)
         for root in (self._ram, self._disk):
             (root(entry.model, entry.fingerprint) / ps.file).unlink(missing_ok=True)
         if ps in entry.slots:
@@ -192,7 +195,7 @@ class Parking:
         if entry is None:
             return
         for ps in list(entry.slots):
-            self._drop(entry, ps, write=False)
+            self._drop(entry, ps, "discarded", write=False)
         for root in (self._ram, self._disk):
             (root(model, entry.fingerprint) / META).unlink(missing_ok=True)
 
@@ -204,9 +207,10 @@ class Parking:
         name = file_name(session) if session else f"slot{slot}.bin"
         old = next((s for s in entry.slots if s.file == name), None)
         if old is not None:
-            self._drop(entry, old, write=False)
+            self._drop(entry, old, "replaced", write=False)
             self.entries[model] = entry
         self.slot_dir(model, fingerprint)
+        started = time.monotonic()
         try:
             r = await engine.save_slot(slot, name)
         except Exception as exc:
@@ -221,6 +225,9 @@ class Parking:
         ps = ParkedSlot(name, int(r["n_saved"]), int(r.get("n_written") or 0), time.time(), session,
                         slot if at_unload else None)
         entry.slots.append(ps)
+        if self.observer is not None:
+            self.observer.parked(model, name, tokens=ps.tokens, nbytes=ps.bytes,
+                                 seconds=time.monotonic() - started, at_unload=at_unload)
         self.entries[model] = entry
         self._write_meta(entry)
         return ps
@@ -259,7 +266,8 @@ class Parking:
         except Exception as exc:
             log.warning("restoring %s into slot %d failed: %s", entry.model, slot, exc)
             restored = 0
-        self._drop(entry, ps)  # live in the engine now (or useless); the file would only go stale
+        # Live in the engine now (or useless); the file would only go stale.
+        self._drop(entry, ps, "restored" if restored else "failed")
         return restored
 
     async def restore_session(self, model: str, fingerprint: str, engine, session: str, slot: int) -> int:
@@ -310,7 +318,7 @@ class Parking:
         for model, entry in list(self.entries.items()):
             expired = [ps for ps in entry.slots if now - ps.saved_at > cooldown]
             for ps in expired:
-                self._drop(entry, ps, write=False)
+                self._drop(entry, ps, "expired", write=False)
             if expired:
                 log.info("%d parked cache(s) of %s expired", len(expired), model)
                 self._write_meta(entry)
@@ -327,7 +335,7 @@ class Parking:
                 shutil.move(str(src), dst / ps.file)
             except OSError as exc:
                 log.warning("moving parked cache of %s to disk failed: %s", entry.model, exc)
-                self._drop(entry, ps)
+                self._drop(entry, ps, "failed")
             else:
                 ps.on_disk = True
                 self._write_meta(entry)

@@ -158,14 +158,18 @@ def _note_needs(body: dict) -> None:
             m = {**m, "content": [p for p in content if p not in pictures]}
         texts.append(json.dumps(m, ensure_ascii=False))
     text = "\n".join(texts) if messages else str(body.get("prompt") or "")
+    log_text = text
     if body.get("tools"):
-        text += json.dumps(body["tools"], ensure_ascii=False)
+        tools = json.dumps(body["tools"], ensure_ascii=False)
+        text, log_text = text + tools, tools + text  # templates put the tools first
     limit = body.get("max_tokens") or body.get("max_completion_tokens") or body.get("n_predict") or 0
     limit = limit if isinstance(limit, int) and limit > 0 else 0
     info.needs = {"prompt_tokens": len(text) // 3 + images * IMAGE_TOKENS + limit,
                   "vision": bool(images), "tools": bool(body.get("tools")),
                   # For the context (M7): the text to count, and room for the reply.
-                  "text": text, "image_tokens": images * IMAGE_TOKENS, "reply": min(limit, REPLY_ROOM)}
+                  # log_text: in the order the engine reads it, for the request
+                  # log, which keeps only hashes of it (reqlog.py).
+                  "text": text, "log_text": log_text, "image_tokens": images * IMAGE_TOKENS, "reply": min(limit, REPLY_ROOM)}
 
 
 IMAGE_TOKENS = 1200  # generous, for one image
@@ -281,6 +285,7 @@ async def ollama_reply(
             name, ok=not error, error=error, seconds=st["total_duration"] / 1e9 - load_s,
             prompt_tokens=st["prompt_eval_count"], cached_tokens=st.get("prompt_cache_count", -1),
             gen_tokens=st["eval_count"], gen_ms=st["eval_duration"] / 1e6,
+            prompt_ms=st["prompt_eval_duration"] / 1e6,
         )
 
     if not stream:
@@ -759,7 +764,7 @@ def create_app(
                 prompt_tokens=int(usage.get("prompt_tokens") or 0),
                 cached_tokens=int(t["cache_n"]) if "cache_n" in t else -1,
                 gen_tokens=int(usage.get("completion_tokens") or t.get("predicted_n") or 0),
-                gen_ms=float(t.get("predicted_ms") or 0),
+                gen_ms=float(t.get("predicted_ms") or 0), prompt_ms=float(t.get("prompt_ms") or 0),
             )
 
         if not up.get("stream"):

@@ -626,6 +626,7 @@ class SallamaTop(App):
             ("offload_protect", duration(k.get("offload_protect")), "used this recently: worth keeping loaded"),
             ("ctx_max", str(k.get("ctx_max", "-")), "chat contexts grow on demand up to this"),
             ("congestion_log_days", str(k.get("congestion_log_days", "-")), "days of congestion events kept on disk"),
+            ("request_log_days", str(k.get("request_log_days", "-")), "days of the request log (no text); 0: off"),
         ]
         knobs = self.query_one("#knobs", DataTable)
         row = knobs.cursor_row

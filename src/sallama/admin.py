@@ -118,7 +118,8 @@ def create_admin_app(settings: Settings, store: Store, manager: ModelManager) ->
             "page_cache_gb": sch.page_cache_bytes / 1e9, "ram_reserve_gb": sch.ram_reserve_bytes / 1e9,
             "move_to_fit": sch.move_to_fit, "load_wait": sch.load_wait,
             "affinity": sch.affinity, "park_min_tokens": sch.park_min_tokens,
-            "congestion_log_days": sch.congestion_log_days, "safety_adaptive": sch.safety_adaptive,
+            "congestion_log_days": sch.congestion_log_days, "request_log_days": sch.request_log_days,
+            "safety_adaptive": sch.safety_adaptive,
             "safety_max_gb": sch.safety_max_bytes / 1e9,
             "on_congestion": ",".join(sch.on_congestion), "substitute_after": sch.substitute_after,
             "breaker_threshold": sch.breaker_threshold, "breaker_window": sch.breaker_window,
@@ -133,7 +134,7 @@ def create_admin_app(settings: Settings, store: Store, manager: ModelManager) ->
     def after_settings_change() -> list[str]:
         """Apply what takes effect at once to loaded models (keep_alive, pins)."""
         for item in manager.running():
-            item.keep_alive = manager.default_keep_alive(item.model)
+            item.keep_alive = manager.default_keep_alive(item.model, item.extra_instance)
         for m in store.list():
             name = m.name.display
             if manager.pinned(m) and name not in manager._loaded and name not in manager.loading:
@@ -302,6 +303,13 @@ def create_admin_app(settings: Settings, store: Store, manager: ModelManager) ->
                 "reserved": manager.outstanding_work(gpus),
                 "totals_since_start": [
             {"model": m, "reason": r, "count": n} for (m, r), n in sorted(manager.congestion.totals.items())]}
+
+    @app.get("/admin/history")
+    async def history(since: float = 24 * 3600, model: str | None = None):
+        """The request log over the last ``since`` seconds, per model (M8)."""
+        start = time.time() - max(1.0, since)
+        return {**await asyncio.to_thread(manager.reqlog.summary, start, model), "window": since,
+                "path": str(manager.reqlog.path), "keep_days": settings.scheduler.request_log_days}
 
     @app.post("/admin/congestion/apply")
     async def congestion_apply(request: Request):
