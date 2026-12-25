@@ -1321,11 +1321,37 @@ Why: bonsai-2:27b and gemma4:26b had unloaded each other 31 times (15
   with layers in RAM. neutrino-2: 115 tok/s on GPU0, tools, thinking,
   122k-token prompt in 36 s. `cache_bench`: reuse unchanged (77.9%).
   `replay.py`, which does not simulate offloading: 46 loads against 45.
-- 267 tests pass; `deploy/check.sh` 14 of 14 after the restart. **Still to do**: MedGemma 2 26B (not in the store
-  yet, so untested; same architecture as gemma4:26b); sallm reading
+- 267 tests pass; `deploy/check.sh` 14 of 14 after the restart. **Still to do**: sallm reading
   `context_window_max`.
 
-**M8 — Self-tuning from our own logs (planned 2026-12-24; phase 1 built, not deployed)**
+**M7 fix (2026-12-25): the image part of a model, and crashed engines; built,
+not deployed.** medgemma2:26b next to gemma4:26b, with the experts of 27
+layers in RAM, said it was ready and died on the first image; the requests
+just after it failed too.
+
+- **Cause**: free memory was counted as total - used, but the driver keeps 370
+  MiB of each card for itself, more than the 256 MiB margin. The load lacked 4
+  MB for the 151 MB the image part works in. llama-server only logs that,
+  answers text, and crashes on an image. gemma4:e4b-it-qat had started like
+  that 17 times since 2026-12-12, qwen4:35b-a3b once.
+- `gpu.py`: a card's `total` is now used + free, what programs can have.
+- `estimate` counts `IMAGE_BUFFER` (256 MiB) for models with a projector.
+- `engine.image_part_failed` finds it in the log at load: `ImageOutOfMemory`,
+  handled like any load that did not fit (more experts to RAM, or unload
+  something), and at last the image part goes to the CPU (`image_cpu`,
+  `--no-mmproj-offload`) until the next load.
+- A crash before the first byte of an answer is `EngineCrashed`: the request
+  is sent once more, to a new engine (chat, generate, completions). A second
+  crash is an error that says so. Embeddings only get the clear error.
+- **On the box** (second server, GPU0 filled up to 6988 MiB free): auto takes
+  30 layers and reads images in 0.6-0.8 s; with 27 forced, the same buffer
+  fails, the image part moves to the CPU, images in 0.9-1.1 s. The 26 s of the
+  very first image did not come back; not explained, probably the experts'
+  first read from disk.
+- `tests/test_image_memory.py`: 12 tests, some on a stand-in process that
+  really dies. 375 tests pass.
+
+**M8 — Self-tuning from our own logs (planned 2026-12-24; phases 1 to 4 built, not deployed)**
 
 Measured from the logs of 2026-12-12 to 24 (the first two days include
 tests; nearly all of it predates M7, so thrash and repeated engine starts are
@@ -1423,9 +1449,106 @@ measured at 30, 120 and 300 s; no setting changed without a record.
 - Checked on a second server with real models: reuse, parking, restoring and
   a reload recorded as they happened, and a shared start that was read again
   got its cause. 285 tests pass.
-- Next: deploy, then a few days of real use before phase 2.
 
-**M9 — Model watch (planned 2026-12-24, not started)**
+**M8 progress (2026-12-24): phase 2 built, not deployed.** `learn.py`; what it
+knows is rebuilt at start from the last 14 days of the request log.
+- `self_tune: off | suggest | apply` (default `suggest`). Measured speeds
+  replace guesses in `suggest` and `apply`; the parking rule is scored in both
+  and followed only in `apply`.
+- Speeds: a fading straight line (fixed part + slope) of seconds to read and to
+  write, per instance, device and experts in RAM. Reading replaces
+  `PREFILL_S_PER_TOKEN` in eviction scores after 5 measurements. Writing is
+  only reported until phase 3.
+- Parking: return rate by model, client and size (wider groups until there
+  are 10 cases), times what a return saves (measured reading, less restoring,
+  by the share of restored caches that was really reused), against measured
+  saving time. Whether a conversation came back is known for skipped caches
+  too, so the rule is always scored against parking everything, and is not
+  followed while it is more than 5 s behind. 1 skip in 20 is parked anyway.
+  At unload everything is parked as before.
+- Backtest of this code on the logged parks (1,562, of which 254 came back;
+  net seconds, by the time a save takes):
+
+  | Rule | 0.15 s | 0.20 s | 0.40 s |
+  |---|---|---|---|
+  | today | +421 | +343 | +31 |
+  | learned | +545 | +524 | +441 |
+  | perfect foresight | +617 | +605 | +562 |
+
+  It saves 551 caches instead of 1,562 (at 0.20 s) and keeps 205 of the 254
+  returns. The old logs have no client, and reading speeds were fixed per
+  model.
+- Known bias: a return is known at once, a cache that is not needed only after
+  the cool-down (30 min). In a burst the return rate reads high, so it parks
+  more than it should, never less.
+- Speech memory: between measured lengths it goes from one to the next (a line
+  through all of them would say twice too much at 120 s); 5 measurements are
+  kept per doubling of the length, so short clips no longer push out a long
+  one. Beyond the longest it is the phase 1 estimate, 20% low at 300 s.
+- Checked on a second server (gemma4:e2b, one slot, `apply`, cool-down 3 s):
+  one conversation among one-off prompts: 33 of 33 returns restored, 19
+  one-offs not parked, none missed. 304 tests pass.
+- Next: restart, a few days in `suggest`, look at `sallama history`, then
+  `apply`.
+
+**M8 progress (2026-12-24): phase 3 built, not deployed.**
+- What slots give, from bonsai's engine log by the average number of requests
+  running while each was written: 71 tok/s with one, 118 in all with two (1.66x;
+  the 1.9x in the table above compared single requests). Three and four are not
+  measured on the GPU: both cards were in use. The rule measures them itself.
+- `learn.SlotRule`: one more slot (up to `slots_max`, 4) when 3 or more requests
+  waited 10 s or more in all for a slot within a day, and the last slot makes
+  writing at least 1.1x faster in all. Once 5 requests were written with all
+  slots busy the change is judged by the same 1.1x: kept, or undone and not
+  tried again for a week. Never below the settings; a `parallel` set by hand is
+  left alone.
+- Slots share one context, so it grows with them: 9 in 10 requests must fit
+  beside each other (bonsai's end at up to 18k tokens, so 3 slots mean 64k). It
+  must fit on the GPU without unloading anything, else it is tried again in an
+  hour.
+- Changed only after 60 s idle, one model at a time, in `self_tune: apply`;
+  `suggest` logs the advice and shows it in `sallama history`. Changes are kept
+  in the request log (`changes`: reason, expected, measured, outcome) and stand
+  after a restart.
+- Parked caches survive a change: saved with 2 slots, restored with 3, 603 of
+  614 tokens reused. So the number of slots left the fingerprint, which means
+  caches parked by the version before are dropped once.
+- `--spec-type ngram-mod` runs on this architecture (bonsai-2:9b, on the CPU):
+  copying code with one fix 18.5 -> 24.0 tok/s (268 of 311 drafted tokens
+  accepted); code with an edit every few lines 20.2 -> 16.0; new text the same.
+  It depends on the work, so it stays off; `extra_args` can turn it on.
+- `bench/slots.py` measures all this on a GPU with room (12 GB for bonsai).
+- Checked on a second server (qwen3.5:0.8b on the CPU, `apply`, idle time cut to
+  2 s): requests queued, 2 -> 3 slots, 94 -> 125 tok/s in all, still 3 after a
+  restart. 315 tests pass.
+- Next: the +30% of the exit line is to be seen on bonsai in real use.
+
+**M8 progress (2026-12-24): phase 4 built, not deployed.**
+- `tuner.py`, not `bench/replay.py` extended: the simulator has to know placement,
+  evictions, parked caches and M7 layouts, and to run on the server. Each night
+  after 03:00, once idle for 10 minutes, a separate process at the lowest
+  priority replays up to 28 days of the request log and searches `keep_alive`,
+  `min_residency` and `offload_protect`. `sallama tune` runs it now.
+- What it minimises: seconds requests waited for loads, for room and for prompts
+  read again.
+- Guards: 200+ requests over 4+ days; the simulation must give the loads that
+  really happened (within 35%), else it says nothing; searched on the older 70%
+  of the days, and must win on the latest 30% by 5% and 20 s a day, and still
+  by 10 s without its best day (one busy hour made a 10 minute `keep_alive` look
+  good). Values set by hand are left alone.
+- `self_tune: apply` sets the change without touching the config file, judges it
+  after 3 days and 100 requests, and undoes it if worse, or after 14 days
+  without enough requests. `suggest` shows it in `sallama history`.
+- Checked on the engine logs of 12-14 to 12-24 (12,062 requests; conversations
+  unknown): 301 loads simulated, 306 real; 0.75 s to run. It finds nothing worth
+  changing: the best is 14 s a day of about 172, chat models only. On the
+  scheduler from before M7 it finds the waits M7 removed (423 s a day). So the
+  settings are near the best it can find, and its use is to notice when the
+  work changes.
+- The terminal UI: switching tabs in the first seconds made the old and the new
+  tab take turns for up to 10 s and lose keys; fixed.
+
+**M9 — Model watch (planned 2026-12-24; phases 1 to 3 built, not deployed)**
 
 Once a day: is there a model that would serve us better than one we use?
 Tried the sources on 12-24, all without a login:
@@ -1435,7 +1558,7 @@ Tried the sources on 12-24, all without a login:
 | `registry.ollama.ai` manifests | a newer build under a tag we have (digest differs) | all 9 checked were current |
 | `/api/datasets?filter=benchmark:official`, `/api/datasets/{id}/leaderboard` | 50 official benchmarks, scores with model size | GPQA and SWE-bench Verified: 222 rows, none verified; GPQA's first is an unknown model claiming 100% |
 | `/api/models/{id}?expand[]=evalResults` | one model's scores | not a documented REST path (documented for the Python client) |
-| `lmarena-ai/leaderboard-dataset` | human votes with error margins, updated daily (434 text models, 233 open) | chat taste; few small models |
+| `lmarena-ai/leaderboard-dataset` (`/rows`, see below) | human votes with error margins, updated daily (434 text models, 233 open) | chat taste; few small models |
 | `/api/models?filter=gguf&sort=trendingScore` | new GGUFs, architecture, context, licence, base model | popularity, many "uncensored" copies |
 | `mteb/results`, `hf-audio/open-asr-leaderboard` | embeddings, speech-to-text | to be read in phase 2 |
 
@@ -1474,6 +1597,36 @@ speech, TUI, metric; (3) trials. Phase 1 needs nothing from M8.
 
 Exit: a week of daily runs with no failed day unnoticed and no alert on a
 single self-reported score; one trial ending in a switch or a reasoned no.
+
+**M9 progress (2026-12-24): phases 1 to 3 built, not deployed.** `watch.py`,
+`trial.py`; what differs from the plan:
+- Arena is read through the dataset server's `/rows`, a page at a time. `/filter`
+  hung after ten questions at once. No ETags: a check is about 30 s and some
+  hundred small requests a day.
+- The architecture test reads the names in `libllama.so`; the size test uses the
+  real file sizes of each repository, at 4 bits or more unless the model was
+  made for fewer. A mixture-of-experts model that does not say so in its name
+  is judged as a dense one, so some are held back as too large.
+- "Newer version" (same family, higher number, about the same size) is a level
+  of its own evidence: worth a look, whatever the scores.
+- Embeddings: MTEB's results repository, five retrieval tasks, 25 models a run
+  (GitHub allows 60 questions an hour without a login), kept 30 days. Speech: only
+  rows the open ASR leaderboard measured itself; parakeet-tdt-0.6b-v3 has none,
+  so it is not compared.
+- What it cannot match is not compared and not mentioned: a fine-tune under its
+  own name (d3, qwythos) needs a line in `watch.models`.
+- What was scored higher but fails a gate is listed apart, with the reason.
+- Trials: ten questions a program can check, and the last `watch.samples`
+  requests, off by default, the only place prompts are written.
+- First real check, with no request log yet, so against every model installed:
+  Ternary-Bonsai-2.5-27B (newer version of bonsai-2:27b, 8.3 GB, one card);
+  gemma-4-31B (Arena 1452 against 1435, but both cards); Qwen3-Embedding-4B
+  (0.678 against 0.585 on five tasks); ARK-ASR-3B (4.8% against whisper's 7.4%, no
+  worker for it). Held back as too large: GLM-5.3-Flash, Qwen3.8-Flash-Next,
+  Ornith-1.5-397B. All tags current.
+- First real trial, two installed models, 80 s: qwen3.5:4b 10 of 10, 207 tok/s,
+  4.7 GB; qwen3.5:0.8b 2 of 10, 757 tok/s, 2.3 GB (it thinks until it runs out).
+- 363 tests pass. The exit line needs a week of use.
 
 **Later, only if the numbers ask for it**: vLLM engine for safetensors models
 with high concurrency.

@@ -12,6 +12,7 @@ margins, recommendations; b closes a breaker, A applies a recommendation).
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 
 import httpx
@@ -232,6 +233,8 @@ class SallamaTop(App):
     #reqbar {{ height: auto; }}
     #reqbar Input {{ width: 40; }}
     #knobs {{ height: auto; max-height: 12; }}
+    #found, #held {{ height: auto; max-height: 12; }}
+    #found_why {{ padding: 1 1; }}
     #rules {{ height: 1fr; }}
     .section {{ padding: 1 1 0 1; }}
 
@@ -297,6 +300,7 @@ class SallamaTop(App):
         Binding("4", "tab('config')", "Config"),
         Binding("5", "tab('logs')", "Logs"),
         Binding("6", "tab('congestion')", "Congestion"),
+        Binding("7", "tab('watch')", "Watch"),
         Binding("l", "load", "Load"),
         Binding("u", "unload", "Unload"),
         Binding("r", "reload", "Reload"),
@@ -306,6 +310,8 @@ class SallamaTop(App):
         Binding("x", "remove_rule", "Remove rule", show=False),
         Binding("b", "reset_breaker", "Close breaker", show=False),
         Binding("A", "apply_advice", "Apply advice", show=False),
+        Binding("c", "check_models", "Check now", show=False),
+        Binding("i", "dismiss_finding", "Dismiss", show=False),
         Binding("p", "pull", "Pull"),
         Binding("d", "delete", "Delete"),
         Binding("q", "quit", "Quit"),
@@ -359,6 +365,14 @@ class SallamaTop(App):
                 yield DataTable(id="advice", cursor_type="row")
                 yield Static(label("Recent events"), classes="section")
                 yield DataTable(id="cevents", cursor_type="row")
+            with TabPane("WATCH", id="watch"):
+                yield Static(id="watch_head")
+                yield Static(label("Better models", "c checks now · i dismisses one until its next version · p pulls it"),
+                             classes="section")
+                yield DataTable(id="found", cursor_type="row")
+                yield Static(id="found_why")
+                yield Static(label("Scored higher, but not for this machine"), classes="section")
+                yield DataTable(id="held", cursor_type="row")
         yield Footer()
 
     def on_mount(self) -> None:
@@ -376,6 +390,9 @@ class SallamaTop(App):
             "REFUSED", "EST.ERR", "CLIENTS")
         self.query_one("#advice", DataTable).add_columns("KIND", "MODEL", "COUNT", "ADVICE")
         self.query_one("#cevents", DataTable).add_columns("TIME", "REASON", "MODEL", "CLIENT", "DETAIL")
+        self.query_one("#found", DataTable).add_columns("", "MODEL", "FOR", "SIZE", "RUNS ON")
+        self.query_one("#held", DataTable).add_columns("MODEL", "FOR", "WHY NOT")
+        self.found: list[dict] = []
         self.advice: list[dict] = []
         self.knob_rows: list[str] = []
         self.refresh_state()
@@ -386,6 +403,7 @@ class SallamaTop(App):
         self.set_interval(5.0, self.refresh_models)
         self.set_interval(2.0, self.refresh_log)
         self.set_interval(3.0, self.refresh_congestion)
+        self.set_interval(5.0, self.refresh_watch)
         self.focus_tab("overview")
 
     # ── polling ──────────────────────────────────────────────────────────
@@ -627,6 +645,8 @@ class SallamaTop(App):
             ("ctx_max", str(k.get("ctx_max", "-")), "chat contexts grow on demand up to this"),
             ("congestion_log_days", str(k.get("congestion_log_days", "-")), "days of congestion events kept on disk"),
             ("request_log_days", str(k.get("request_log_days", "-")), "days of the request log (no text); 0: off"),
+            ("self_tune", k.get("self_tune", "-"), "rules learned from that log: off, suggest, apply"),
+            ("slots_max", str(k.get("slots_max", "-")), "most slots self_tune gives a chat model"),
         ]
         knobs = self.query_one("#knobs", DataTable)
         row = knobs.cursor_row
@@ -746,6 +766,84 @@ class SallamaTop(App):
                                                 ("oom_failed", "load_wait_timeout", "refused") else T.WARN),
                            what, e.get("client") or "-", Text((e.get("detail") or "")[:90], style=T.MUTED))
 
+    @work(exclusive=True, group="watch")
+    @_quiet_on_exit
+    async def refresh_watch(self) -> None:
+        if self.query_one(TabbedContent).active != "watch":
+            return
+        try:
+            data = await self.admin.call("GET", "/admin/watch")
+        except AdminError:
+            return
+        if not data["enabled"]:
+            head = [Text("the daily check is off (sallama watch on)", style=T.MUTED)]
+        else:
+            head = [label("checked"), "  ", Text(f"{duration(time.time() - data['at'])} ago" if data["at"] else "not yet",
+                                                 style=T.TEXT)]
+            head += ["   ", label("next"), "  ", Text("running now" if data["running"] else
+                                                      f"in {duration(max(0, data['next_at'] - time.time()))}", style=T.TEXT)]
+            for name, s in data["sources"].items():
+                if s["error"]:
+                    head += ["\n", tag(f"{name}: {s['error'][:100]}", T.WARN)]
+        self.query_one("#watch_head", Static).update(Text.assemble(*head))
+        table = self.query_one("#found", DataTable)
+        row = table.cursor_row
+        table.clear()
+        self.found = data["findings"]
+        names = {"update": ("newer build", T.TEXT), "better": ("BETTER", f"bold {T.HOT}"), "look": ("look", T.WARN)}
+        for i, x in enumerate(self.found):
+            text, style = names[x["level"]]
+            table.add_row(Text(text, style=style), x["candidate"], x["model"],
+                          f"{gib(x['size'])} GB" if x["size"] else "-", x["fit"] or "-", key=str(i))
+        if table.row_count:
+            table.move_cursor(row=min(row, table.row_count - 1))
+        self.show_finding()
+        held = self.query_one("#held", DataTable)
+        held.clear()
+        for x in data["held_back"]:
+            held.add_row(x["candidate"], x["model"], Text(x["reason"], style=T.MUTED))
+
+    @on(DataTable.RowHighlighted, "#found")
+    def show_finding(self) -> None:
+        table = self.query_one("#found", DataTable)
+        text = Text("nothing better found for the models you use", style=T.MUTED)
+        if self.found and 0 <= table.cursor_row < len(self.found):
+            x = self.found[table.cursor_row]
+            text = Text("\n".join([*x["why"], *(f"note: {n}" for n in x["notes"]),
+                                   *([f"sallama pull {x['pull']}"] if x["pull"] else [])]), style=T.TEXT)
+        self.query_one("#found_why", Static).update(text)
+
+    def finding(self) -> dict | None:
+        row = self.query_one("#found", DataTable).cursor_row
+        on_tab = self.query_one(TabbedContent).active == "watch"
+        return self.found[row] if on_tab and 0 <= row < len(self.found) else None
+
+    @work(group="action")
+    async def action_check_models(self) -> None:
+        if self.query_one(TabbedContent).active != "watch":
+            return
+        self.notify("asking the public lists, about half a minute")
+        try:
+            data = await self.admin.call("POST", "/admin/watch/run")
+        except AdminError as exc:
+            self.notify(str(exc), title="check failed", severity="error", timeout=8)
+            return
+        self.notify(f"{len(data['findings'])} found")
+        self.refresh_watch()
+
+    @work(group="action")
+    async def action_dismiss_finding(self) -> None:
+        x = self.finding()
+        if x is None:
+            return
+        try:
+            await self.admin.call("POST", "/admin/watch/dismiss", json={"what": x["id"]})
+        except AdminError as exc:
+            self.notify(str(exc), severity="error", timeout=8)
+            return
+        self.notify(f"{x['candidate']}: dismissed until its next version")
+        self.refresh_watch()
+
     # ── actions ──────────────────────────────────────────────────────────
     def action_tab(self, tab: str) -> None:
         self.query_one(TabbedContent).active = tab
@@ -758,6 +856,8 @@ class SallamaTop(App):
             self.refresh_config()
         elif tab == "congestion":
             self.refresh_congestion()
+        elif tab == "watch":
+            self.refresh_watch()
 
     @on(TabbedContent.TabActivated)
     def tab_activated(self, event: TabbedContent.TabActivated) -> None:
@@ -765,14 +865,22 @@ class SallamaTop(App):
 
     def focus_tab(self, tab: str | None) -> None:
         target = {"overview": "#loaded", "models": "#store", "requests": "#reqs", "config": "#knobs",
-                  "logs": "#log", "congestion": "#cong"}.get(tab or "")
+                  "logs": "#log", "congestion": "#cong", "watch": "#found"}.get(tab or "")
         if not target:
             return
         try:  # widgets live on the main screen, not on a dialog that may be open
             widget = self.screen_stack[0].query_one(target)
         except Exception:
             return
-        self.call_after_refresh(widget.focus)
+
+        def focus() -> None:
+            # Only if the tab is still the open one: focusing a widget opens its
+            # tab, so a late focus would go back to the tab just left, that
+            # would focus again, and the two would take turns for seconds.
+            if self.screen_stack[0].query_one(TabbedContent).active == tab:
+                widget.focus()
+
+        self.call_after_refresh(focus)
 
     def selected(self) -> str | None:
         """Model under the cursor in the visible table."""
@@ -974,7 +1082,15 @@ class SallamaTop(App):
                 self.query_one(TabbedContent).active = "models"
                 self.pull_model(name)
 
-        self.push_screen(AskText("Pull which model?", "e.g. gemma4:e4b-it-qat"), chosen)
+        x = self.finding()
+        if x is None:
+            self.push_screen(AskText("Pull which model?", "e.g. gemma4:e4b-it-qat"), chosen)
+        elif not x["pull"]:
+            self.notify(f"sallama cannot run {x['candidate']}", severity="warning")
+        else:
+            size = f" ({gib(x['size'])} GB)" if x["size"] else ""
+            self.push_screen(Confirm(f"Pull {x['pull']}{size}? {x['model']} stays as it is."),
+                             lambda yes: chosen(x["pull"] if yes else None))
 
     @work(exclusive=True, group="pull")
     async def pull_model(self, name: str) -> None:

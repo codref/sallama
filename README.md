@@ -154,10 +154,10 @@ uv run sallama top
 Overview (GPUs, RAM, loaded models with queue, class, cache reuse and speed;
 warm models with parked caches), Models (hot/warm/cold; load, unload, reload,
 edit, pin with `P`, pull, delete), Requests (live list, filter by model or
-client), Config (priority rules, pins, scheduler settings), Logs and
+client), Config (priority rules, pins, scheduler settings), Logs,
 Congestion (what ran out of GPU memory and why, circuit breakers, safety
 margins, recommendations; `b` closes a breaker, `A` applies a
-recommendation). The same actions as commands, for scripts:
+recommendation) and Watch (better models). The same actions as commands, for scripts:
 
 ```bash
 uv run sallama set gemma4:e4b-it-qat ctx_size 16k
@@ -182,6 +182,44 @@ stops it).
 ```bash
 sallama history --since 168h
 ```
+
+**Learning from it.** From that log sallama measures how fast each model
+reads and writes, and how often a parked conversation comes back. By default
+(`self_tune: suggest`) it only keeps score: `sallama history` shows how many
+caches were not worth parking and the seconds that would have saved. To follow
+the learned rule, `sallama scheduler self_tune apply`; it stops following it
+while it does worse than parking everything. `off` uses fixed rules only.
+
+The same setting covers the number of slots of a chat model. When requests
+keep waiting for a slot, and writing gets faster in all with every slot busy,
+it advises one more (up to `slots_max`). With `apply` it makes the change while
+the model is idle, with a larger context if needed, and takes it back if it did
+not help. A `parallel` you set yourself is never changed.
+
+Each night, when idle, it also replays the log of the last weeks with other
+values of `keep_alive`, `min_residency` and `offload_protect`, and reports one
+that would have saved time on days it was not chosen on (`sallama tune` does it
+now). With `apply` it uses it, and goes back if real use gets worse.
+
+**Better models.** Once a day sallama asks public lists (Arena's human votes,
+Hugging Face's leaderboards and GGUF repositories, MTEB, the open ASR
+leaderboard, Ollama's registry) whether something would serve you better than
+what you use. It must run on this engine, fit your cards and keep the tools,
+images and context you use. A maker's own scores are at most "worth a look".
+
+```bash
+sallama watch                    # what it found, why, and the command to pull it
+sallama watch run                # check now, about half a minute
+sallama watch dismiss 2          # hide one until its next version
+sallama watch trial 1            # pull it and ask it and yours the same questions
+sallama watch off
+```
+
+Nothing is pulled or replaced by itself. Your models are named to nobody but the
+registry each came from. A trial can also use your own requests: `sallama watch
+samples 20` keeps the text of the last 20 chat requests in
+`~/.local/share/sallama/samples.jsonl` (off by default; `samples 0` deletes
+them). In the terminal UI: tab 7.
 
 **Scheduling.** Each request gets a class: `speech` > `interactive` > `helper`
 > `batch`, from the `X-Sallama-Priority` header, else the first matching rule
@@ -284,10 +322,16 @@ scheduler:
   on_congestion: substitute,cpu,refuse
   breaker_threshold: 3      # failed loads in breaker_window (10m) refuse it for breaker_cooldown (60s)
   auto_demote: suggest      # off, suggest, apply
+  self_tune: suggest        # off, suggest, apply: rules learned from the request log
+  slots_max: 4              # most slots self_tune gives a chat model
   offload: auto             # experts in RAM rather than unload a model in use; off
   offload_max_ram_gb: 48
   offload_protect: 10m      # used this recently: in use
   ctx_max: 128k             # chat contexts grow on demand up to this
+watch:                      # or "watch: off"
+  samples: 0                # chat requests kept, with their text, to try models on
+  models:                   # whose scores stand for a model that does not say what it was made from
+    "my-tune:9b": Qwen/Qwen3.5-9B
 ```
 Per model, when it cannot be loaded: `substitutes: auto` (or a list),
 `cpu_fallback: true`, `on_congestion: refuse`. `auto` never picks a medical

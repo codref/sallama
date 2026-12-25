@@ -178,9 +178,10 @@ class Parking:
         entry = self.entries.get(model)
         return [s.session for s in entry.slots if s.session] if entry else []
 
-    def _drop(self, entry: Parked, ps: ParkedSlot, outcome: str, *, write: bool = True) -> None:
+    def _drop(self, entry: Parked, ps: ParkedSlot, outcome: str, *, write: bool = True,
+              seconds: float = 0.0) -> None:
         if self.observer is not None:
-            self.observer.park_ended(entry.model, ps.file, outcome)
+            self.observer.park_ended(entry.model, ps.file, outcome, seconds)
         for root in (self._ram, self._disk):
             (root(entry.model, entry.fingerprint) / ps.file).unlink(missing_ok=True)
         if ps in entry.slots:
@@ -201,7 +202,7 @@ class Parking:
 
     # ── park and restore ─────────────────────────────────────────────────
     async def park_slot(self, model: str, fingerprint: str, engine, slot: int, session: str = "", *,
-                        at_unload: bool = False) -> ParkedSlot | None:
+                        at_unload: bool = False, client: str = "") -> ParkedSlot | None:
         """Save one slot's cache as ``session``'s (replacing what it had parked)."""
         entry = self._entry(model, fingerprint)
         name = file_name(session) if session else f"slot{slot}.bin"
@@ -227,7 +228,7 @@ class Parking:
         entry.slots.append(ps)
         if self.observer is not None:
             self.observer.parked(model, name, tokens=ps.tokens, nbytes=ps.bytes,
-                                 seconds=time.monotonic() - started, at_unload=at_unload)
+                                 seconds=time.monotonic() - started, at_unload=at_unload, client=client)
         self.entries[model] = entry
         self._write_meta(entry)
         return ps
@@ -258,6 +259,7 @@ class Parking:
 
     async def _restore_one(self, entry: Parked, ps: ParkedSlot, engine, slot: int) -> int:
         target = self.slot_dir(entry.model, entry.fingerprint)
+        started = time.monotonic()
         try:
             if ps.on_disk:
                 shutil.copyfile(self._disk(entry.model, entry.fingerprint) / ps.file, target / ps.file)
@@ -267,7 +269,7 @@ class Parking:
             log.warning("restoring %s into slot %d failed: %s", entry.model, slot, exc)
             restored = 0
         # Live in the engine now (or useless); the file would only go stale.
-        self._drop(entry, ps, "restored" if restored else "failed")
+        self._drop(entry, ps, "restored" if restored else "failed", seconds=time.monotonic() - started)
         return restored
 
     async def restore_session(self, model: str, fingerprint: str, engine, session: str, slot: int) -> int:

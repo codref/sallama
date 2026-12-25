@@ -46,6 +46,29 @@ def engine_version(root: Path) -> str:
     return m.group(1) if m else (text.splitlines() or ["unknown"])[0]
 
 
+_libraries: dict[tuple, bytes] = {}
+
+
+def knows(root: Path, architecture: str) -> bool:
+    """Can this llama-server load a GGUF of ``architecture``? Its library
+    names each one it was built with, as text or, when that is too short to be
+    stored as text, as the class that builds it. True when it cannot be read."""
+    path = root / "libllama.so"
+    try:
+        stamp = (str(path.resolve()), path.stat().st_mtime_ns)
+        if stamp not in _libraries:
+            data = path.read_bytes()
+            _libraries.clear()
+            # Only the names: the library is 40 MB.
+            _libraries[stamp] = b"\0".join({*re.findall(rb"(?<=\0)[a-z][a-z0-9_.-]{1,40}(?=\0)", data),
+                                            *re.findall(rb"\d+llama_model_[a-z0-9_]+", data)})
+    except OSError:
+        return True
+    symbol = "llama_model_" + architecture.replace("-", "_").replace(".", "_")
+    names = b"\0" + _libraries[stamp] + b"\0"
+    return f"\0{architecture}\0".encode() in names or f"\0{len(symbol)}{symbol}".encode() in names
+
+
 def _ollama_version() -> str:
     try:
         out = subprocess.run(["ollama", "--version"], capture_output=True, text=True, timeout=10)

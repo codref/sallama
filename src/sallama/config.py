@@ -144,6 +144,33 @@ class ModulesSettings:
 
 
 @dataclass
+class WatchSettings:
+    """Daily check for better models (M9, watch.py)."""
+
+    enabled: bool = True
+    # Our model -> the Hugging Face model whose scores stand for it, when its
+    # name and file do not say: {"bonsai-2:27b": "Qwen/Qwen3.8-27B"}.
+    models: dict[str, str] = field(default_factory=dict)
+    # Keep the last so many real requests, text included, in this machine's
+    # data folder, to try a new model on them (samples.py). 0: none.
+    samples: int = 0
+
+
+def parse_watch(raw) -> WatchSettings:
+    if raw is None:
+        return WatchSettings()
+    if not isinstance(raw, dict):  # watch: off
+        return WatchSettings(enabled=parse_bool(raw))
+    w = WatchSettings()
+    if raw.get("enabled") is not None:
+        w.enabled = parse_bool(raw["enabled"])
+    w.models = {str(k): str(v) for k, v in (raw.get("models") or {}).items()}
+    if raw.get("samples") is not None:
+        w.samples = max(0, int(raw["samples"]))
+    return w
+
+
+@dataclass
 class SplitSettings:
     """Parallel chunked transcription (M4b)."""
 
@@ -221,6 +248,13 @@ class SchedulerSettings:
     # Days of the request log (reqlog.py: no text, only hashes); 0 stops
     # recording and leaves what is there.
     request_log_days: int = 90
+    # Rules learned from the request log (learn.py): off: fixed rules only;
+    # suggest: score them beside today's and report; apply: follow them.
+    # Measured speeds replace guesses in both.
+    self_tune: str = "suggest"
+    # Most slots self_tune may give a chat model whose requests queue (only
+    # without a parallel of its own in the settings).
+    slots_max: int = 4
     # Keep free per GPU, beyond the estimate, what recent estimates missed
     # by (90th percentile), from 256 MB up to safety_max_bytes.
     safety_adaptive: bool = True
@@ -269,7 +303,7 @@ SCHEDULER_KEYS = {
     "min_residency": "duration", "cooldown": "duration", "parking": "bool", "park_ram_gb": "gb",
     "page_cache_gb": "gb", "ram_reserve_gb": "gb", "move_to_fit": "bool", "load_wait": "duration",
     "affinity": "bool", "park_min_tokens": "int", "default_priority": "priority",
-    "congestion_log_days": "int", "request_log_days": "int", "safety_adaptive": "bool", "safety_max_gb": "gb",
+    "congestion_log_days": "int", "request_log_days": "int", "self_tune": "demote", "slots_max": "int", "safety_adaptive": "bool", "safety_max_gb": "gb",
     "on_congestion": "ladder", "substitute_after": "duration", "breaker_threshold": "int",
     "breaker_window": "duration", "breaker_cooldown": "duration", "substitute_report": "report",
     "cpu_kinds": "kinds", "cpu_max_gb": "gb", "auto_demote": "demote", "auto_demote_threshold": "int",
@@ -389,6 +423,7 @@ class Settings:
     )
     speech: SpeechSettings = field(default_factory=SpeechSettings)
     modules: ModulesSettings = field(default_factory=ModulesSettings)
+    watch: WatchSettings = field(default_factory=WatchSettings)
     models: dict[str, ModelSettings] = field(default_factory=dict)
     scheduler: SchedulerSettings = field(default_factory=SchedulerSettings)
     # Requests' class: header X-Sallama-Priority, else these rules, else the
@@ -399,6 +434,32 @@ class Settings:
     # set a device themselves (16 GB cards, minus room for KV cache).
     single_gpu_max_bytes: int = 13 * 10**9
     big_model_device: str = "CUDA0,CUDA1"
+    # Set in the file by hand (keep_alive and scheduler keys): the nightly
+    # tuner (tuner.py) leaves them alone.
+    by_hand: set[str] = field(default_factory=set)
+    # Values the tuner found, used with ``self_tune: apply``, and the ones
+    # they stand in for.
+    tuned: dict[str, float] = field(default_factory=dict)
+    _untuned: dict[str, float] = field(default_factory=dict)
+
+    def knob(self, name: str) -> float:
+        return self.keep_alive if name == "keep_alive" else getattr(self.scheduler, name)
+
+    def _set_knob(self, name: str, value: float) -> None:
+        setattr(self if name == "keep_alive" else self.scheduler, name, value)
+
+    def use_tuned(self, fresh: bool = False) -> None:
+        """Put the tuner's values in place, or take them out when they no
+        longer apply. ``fresh``: the settings were just read from the file."""
+        if not fresh:
+            for name, value in self._untuned.items():
+                self._set_knob(name, value)
+        self._untuned = {}
+        if self.scheduler.self_tune == "apply":
+            for name, value in self.tuned.items():
+                if name not in self.by_hand:
+                    self._untuned[name] = self.knob(name)
+                    self._set_knob(name, value)
 
     @property
     def models_dir(self) -> Path:
@@ -440,10 +501,11 @@ class Settings:
         for name, value in self.cli_overrides.items():
             setattr(other, name, value)
         for name in ("keep_alive", "registry", "embedding_defaults", "completion_defaults", "speech_defaults",
-                     "speech", "modules", "models", "engine",
+                     "speech", "modules", "watch", "models", "engine",
                      "single_gpu_max_bytes", "big_model_device", "scheduler", "priority_rules",
-                     "default_priority"):
+                     "default_priority", "by_hand"):
             setattr(self, name, getattr(other, name))
+        self.use_tuned(fresh=True)
         return [
             name for name in ("home", "host", "port", "admin_socket")
             if getattr(self, name) != getattr(other, name)
@@ -506,16 +568,17 @@ def _scheduler_settings(raw: dict | None) -> SchedulerSettings:
         s.on_congestion = parse_ladder(raw["on_congestion"])
     if raw.get("cpu_kinds") is not None:
         s.cpu_kinds = parse_kinds(raw["cpu_kinds"])
-    if raw.get("auto_demote") is not None:
-        mode = "off" if raw["auto_demote"] is False else str(raw["auto_demote"]).lower()
-        if mode not in DEMOTE_MODES:
-            raise ValueError(f"auto_demote must be one of: {', '.join(DEMOTE_MODES)}")
-        s.auto_demote = mode
+    for key in ("auto_demote", "self_tune"):
+        if raw.get(key) is not None:
+            mode = "off" if raw[key] is False else str(raw[key]).lower()
+            if mode not in DEMOTE_MODES:
+                raise ValueError(f"{key} must be one of: {', '.join(DEMOTE_MODES)}")
+            setattr(s, key, mode)
     if raw.get("substitute_report"):
         if str(raw["substitute_report"]).lower() not in SUBSTITUTE_REPORTS:
             raise ValueError(f"substitute_report must be one of: {', '.join(SUBSTITUTE_REPORTS)}")
         s.substitute_report = str(raw["substitute_report"]).lower()
-    for key in ("park_min_tokens", "congestion_log_days", "request_log_days", "breaker_threshold",
+    for key in ("park_min_tokens", "congestion_log_days", "request_log_days", "slots_max", "breaker_threshold",
                 "auto_demote_threshold"):
         if raw.get(key) is not None:
             setattr(s, key, int(raw[key]))
@@ -581,6 +644,7 @@ def load_settings(path: str | Path | None = None) -> Settings:
     if sp.get("accept_licenses"):
         s.speech.accept_licenses = [str(x) for x in sp["accept_licenses"]]
     s.modules.accept_licenses = [str(x) for x in (raw.get("modules") or {}).get("accept_licenses") or []]
+    s.watch = parse_watch(raw.get("watch"))
     split = sp.get("split") or {}
     for key in ("min_seconds", "chunk_seconds"):
         if key in split:
@@ -591,6 +655,9 @@ def load_settings(path: str | Path | None = None) -> Settings:
         s.speech.split.use_cpu = bool(split["use_cpu"])
     s.models = {name: _model_settings(m) for name, m in (raw.get("models") or {}).items()}
     s.scheduler = _scheduler_settings(raw.get("scheduler"))
+    s.by_hand = {k for k, v in (raw.get("scheduler") or {}).items() if v is not None}
+    if raw.get("keep_alive") is not None:
+        s.by_hand.add("keep_alive")
     s.priority_rules = [Rule.parse(r) for r in raw.get("priority_rules") or []]
     if raw.get("default_priority"):
         s.default_priority = check_priority(raw["default_priority"])

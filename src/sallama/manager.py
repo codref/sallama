@@ -34,27 +34,31 @@ import logging
 import math
 import os
 import re
+import sys
 import time
 from collections import defaultdict
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from . import config_edit, gguf, modules, speech
+from . import config_edit, gguf, modules, speech, tuner
 from .config import Settings, load_settings, parse_keep_alive, parse_ladder  # noqa: F401 (re-exported)
 from .congestion import BREAKER_MAX_COOLDOWN, FAILURES, Breaker, CongestionLog
 from .cooldown import Parking, resident_fraction, warm
-from .engine import LlamaServer, ModelSpec, ModelUnavailable, OutOfMemory
+from .engine import ImageOutOfMemory, LlamaServer, ModelSpec, ModelUnavailable, OutOfMemory
 from .gpu import gpu_status, ram_status
 from .layout import OFFLOAD_STEP, UPGRADE_SHARE, context_step, least_offload
+from .learn import LEARN_DAYS, REFUSED, Advice, BusyClock, Learned
 from .reqlog import RequestLog, Served
 from .scheduler import (
     PriorityGate, Resident, choose_victims, classify, current_request, devices_of, estimate_vram,
     eviction_score, flag, rank,
 )
-from .sessions import Session
+from .sessions import Session, file_name
 from .stats import Stats
 from .store import Model, Store
+from .trial import Samples, Trial
+from .watch import Watch
 
 log = logging.getLogger(__name__)
 
@@ -62,10 +66,10 @@ TAU = 600.0  # seconds: request rate and "served recently" fade over this
 SAFETY = 256 * 2**20  # per GPU, kept free beyond the estimate (the floor when adaptive)
 ESTIMATE_SAMPLES = 20  # recent estimate errors per GPU the adaptive margin looks at
 ESTIMATE_WINDOW = 24 * 3600
-PREFILL_S_PER_TOKEN = 0.0002  # rebuilding a lost prompt cache (gemma4:26b: 28k tokens ≈ 4.7 s)
+PREFILL_S_PER_TOKEN = 0.0002  # until measured (learn.py): rebuilding a lost prompt cache (gemma4:26b: 28k tokens ≈ 4.7 s)
 DISK_BYTES_S = 2.5e9  # reading weights that left the page cache
 SPILL_SHARE = 0.8  # of a card, for a model that spills to RAM anyway
-WORK_SAMPLES = 20  # speech: recent (seconds, bytes) kept per model
+WORK_SAMPLES = 5  # speech: recent (seconds, bytes) kept per model, for each doubling of the length
 WORK_MARGIN = 1.25  # speech: on top of what the measurements say
 WORK_BOUND_AGE = 7 * 86400  # speech: how long an out-of-memory counts as "needs more than this"
 
@@ -79,8 +83,17 @@ CPU_RAM_FACTOR = 1.5  # RAM a CPU engine needs, as a multiple of its weights (KV
 
 
 DRAFT_BUFFER = 400 * 2**20  # a draft model's own context and scratch, beyond its weights
+# What the image part works in, beyond its weights (measured: 101 + 144 MiB with
+# sound for gemma4:e4b, 151 for the 26B ones, 248 for qwen4:35b-a3b).
+IMAGE_BUFFER = 256 * 2**20
 _SPECIALISED = re.compile(r"medgemma|meditron|medllama|biomistral|\bmed(ical|icine)?\b|clinical|biomed", re.I)
 GROW = "larger context"  # why a model is unloaded to grow
+NO_ROOM_RETRY = 3600.0  # another slot that did not fit is tried again after this
+TUNE_HOUR = 3  # the nightly tuner runs from this hour (local time) on, once a day
+TUNE_IDLE = 10 * 60.0  # and only when nobody asked for anything this long
+TUNE_DAYS = 28  # of the request log it replays
+TUNE_TIMEOUT = 1800.0
+TUNE_REST = 14  # days before settings that were undone are tried again
 UPGRADE_IDLE = 60.0  # a model partly in RAM moves back to the GPU when idle this long
 
 
@@ -106,15 +119,37 @@ class NoRoom(OutOfMemory):
         self.congestion_recorded = True
 
 
+def keep_work(samples: list[list[float]]) -> list[list[float]]:
+    """The latest ``WORK_SAMPLES`` of each length (each doubling), failures
+    apart: many short clips must not push out the one long recording."""
+    count: dict[tuple, int] = defaultdict(int)
+    out = []
+    for x in reversed(samples):
+        kind = (len(x), int(math.log2(max(1.0, x[0]))))
+        count[kind] += 1
+        if count[kind] <= WORK_SAMPLES:
+            out.append(x)
+    return out[::-1]
+
+
 def fit_work(samples: list[tuple[float, float]], seconds: float) -> float | None:
-    """Speech working memory for ``seconds`` of audio: a fixed part plus so
-    much a second, fitted to the measurements and raised to cover them all.
-    (One rate for all lengths, as before, took the fixed part of the shortest
-    clip for a rate: 12 GB for 5 minutes on parakeet.) Beyond the longest
-    measurement it grows in proportion: more than the line says, since
-    attention grows faster than the audio."""
+    """Speech working memory for ``seconds`` of audio. Between measurements:
+    from one to the next, never less than a shorter one took. Beyond the
+    longest: a fixed part plus so much a second, fitted and raised to cover
+    them all, then in proportion (more than the line says, since attention
+    grows faster than the audio). One rate for all lengths, as before, took
+    the fixed part of the shortest clip for a rate: 12 GB for 5 minutes on
+    parakeet."""
     if not samples:
         return None
+    before = (0.0, 0.0)
+    for s, b in sorted(samples):
+        point = (s, max(b, before[1]))
+        if seconds <= s:
+            if not before[0] or s == before[0]:
+                return point[1]
+            return before[1] + (point[1] - before[1]) * (seconds - before[0]) / (s - before[0])
+        before = point
     n = len(samples)
     mean_s, mean_b = sum(s for s, _ in samples) / n, sum(b for _, b in samples) / n
     spread = sum((s - mean_s) ** 2 for s, _ in samples)
@@ -123,8 +158,6 @@ def fit_work(samples: list[tuple[float, float]], seconds: float) -> float | None
     if fixed < 0:
         fixed, slope = 0.0, max(b / s for s, b in samples)
     longest = max(s for s, _ in samples)
-    if seconds <= longest:
-        return fixed + slope * seconds
     return (fixed + slope * longest) * seconds / longest
 
 
@@ -171,6 +204,7 @@ class SlotState:
     busy: bool = False
     used_at: float = 0.0
     tokens: int = 0  # cached tokens; -1 unknown (ask the engine)
+    client: str = ""  # who sent its last request
 
 
 @dataclass
@@ -187,6 +221,7 @@ class Loaded:
     slots: list[SlotState] = field(default_factory=list)  # with session affinity only
     parks: int = 0  # slots parked to make room for another conversation
     restores: int = 0  # conversations whose parked cache came back
+    clock: BusyClock = field(default_factory=BusyClock)
     # Speech (M6): GPU memory per GPU with no request running (measured a
     # second after load), and working memory reserved by requests running.
     base_vram: dict[int, int] = field(default_factory=dict)
@@ -265,6 +300,17 @@ class ModelManager:
         self.parking = Parking(settings.scheduler.park_dir, settings.home / "parked")
         # What the server learns from (M8); written from start() on.
         self.reqlog = RequestLog(settings.home / "requests.db", settings.scheduler.request_log_days)
+        self.learned = Learned()  # from the request log and what follows (learn.py)
+        self.tuned: dict[str, tuple[int, int]] = {}  # model -> (slots, context) set by self_tune
+        self._advised: set[tuple[str, int]] = set()  # logged once
+        self._on_trial: set[str] = set()  # models whose last change is not judged yet
+        # The nightly tuner (tuner.py): its last report, kept over restarts.
+        self._tuner_path = settings.home / "tuner.json"
+        self.tuner_report: dict = {}
+        self._tuning = False
+        self.watch = Watch(settings, store, self)  # better models (M9)
+        self.samples = Samples(settings.home / "samples.jsonl")
+        self.trial = Trial(settings, store, self, self.samples)
         self.stats.sink = self._log_event
         self.parking.observer = self.reqlog
         self._measured_path = settings.home / "measured.json"
@@ -360,12 +406,17 @@ class ModelManager:
         device = ms.device
         if kind != "embedding" and not (own and own.device) and model.size > self.settings.single_gpu_max_bytes:
             device = self.settings.big_model_device
+        parallel = ms.parallel or 1
+        if kind == "completion" and self._tunable(model):
+            slots, tuned_ctx = self.tuned.get(model.name.display, (0, 0))
+            if slots > parallel:
+                parallel, ctx = slots, max(ctx, min(tuned_ctx, trained))
         spec = ModelSpec(
             name=model.name.display,
             kind=kind,
             weights=self.store.weights_path(model),
             ctx_size=ctx,
-            parallel=ms.parallel or 1,
+            parallel=parallel,
             device=device if device not in ("", "auto") else None,
             projector=self.store.projector_path(model) if kind != "embedding" else None,
             draft=self.store.draft_path(model) if kind != "embedding" and ms.draft is not False else None,
@@ -447,7 +498,8 @@ class ModelManager:
                 if other.startswith(prefix) and len(used) == 1:
                     return {target[0]: next(iter(used.values()))}
         devices = devices_of(spec.device, len(gpus) or 2)
-        extras = sum(self._file_size(p) for p in (spec.projector, spec.draft) if p)
+        projector = None if spec.image_cpu else spec.projector
+        extras = sum(self._file_size(p) for p in (projector, spec.draft) if p) + (IMAGE_BUFFER if projector else 0)
         try:
             meta = self.metadata(model)
         except Exception:
@@ -501,7 +553,7 @@ class ModelManager:
     def _read_work(self) -> dict[str, list[list[float]]]:
         try:
             raw = json.loads(self._work_path.read_text())
-            return {str(k): [[float(x) for x in item] for item in v if len(item) in (2, 3)][-WORK_SAMPLES:]
+            return {str(k): keep_work([[float(x) for x in item] for item in v if len(item) in (2, 3)])
                     for k, v in raw.items()}
         except (OSError, ValueError, TypeError, AttributeError):
             return {}
@@ -531,7 +583,7 @@ class ModelManager:
             # Longer audio in less memory: that out-of-memory had another cause.
             samples[:] = [x for x in samples if len(x) == 2 or x[0] > seconds or x[1] < work_bytes]
             samples.append([round(seconds, 2), int(work_bytes)])
-        del samples[:-WORK_SAMPLES]
+        samples[:] = keep_work(samples)
         self._write_work()
 
     def _drop_impossible_work(self, name: str, gpus: list[dict]) -> None:
@@ -636,7 +688,11 @@ class ModelManager:
         size = sum(self._file_size(p) for p in self.weight_files(loaded.model))
         res = self.residency.get(key)
         cold = (1 - res) * size / DISK_BYTES_S if res is not None else 0.0
-        reprocess = self.stats.max_prompt(key) * PREFILL_S_PER_TOKEN
+        prompt = self.stats.max_prompt(key)
+        reprocess = prompt * PREFILL_S_PER_TOKEN
+        if self.settings.scheduler.self_tune != "off":
+            measured = self.learned.speeds.read_seconds(self._layout(key, loaded), prompt)
+            reprocess = reprocess if measured is None else measured
         if loaded.spec.slot_dir is not None:
             reprocess *= 0.1  # parked and restored
         return load_s + cold + reprocess
@@ -663,15 +719,41 @@ class ModelManager:
         return None
 
     # ── lifecycle ────────────────────────────────────────────────────────
+    def _layout(self, key: str, loaded: Loaded) -> tuple:
+        """What speed depends on (as in the request log)."""
+        return key, loaded.spec.device or "", loaded.spec.cpu_moe
+
     def _log_event(self, event) -> None:
+        info = current_request.get()
         try:
-            self.reqlog.event(event, current_request.get())
+            served = info.served if info is not None else None
+            if event.kind == "request" and served is not None and served.clock is not None:
+                served.busy_avg = served.clock.average(event.gen_ms / 1000)
+            self.reqlog.event(event, info)
+            keep = self.settings.watch.samples
+            if keep and event.kind == "request" and event.ok and info is not None and info.client != tuner.OURS \
+                    and (info.needs or {}).get("body"):
+                self._spawn(asyncio.to_thread(self.samples.add, event.model, info.needs["body"], keep))
+            if event.kind == "request" and event.ok and served is not None:
+                self.learned.request((served.key, served.device, served.cpu_moe), event.prompt_tokens,
+                                     event.cached_tokens, event.prompt_ms, event.gen_tokens, event.gen_ms,
+                                     event.restored, served.busy_avg, served.slot_wait_s, event.at)
         except Exception:  # never the request's problem
             log.exception("request log: event lost")
 
     def start(self) -> None:
         if self._reaper is None:
             self.reqlog.open()
+            self.learned.parks.keep_s = self.settings.scheduler.cooldown
+            now = time.time()
+            changes = self.reqlog.changes()
+            self.learned.replay(*self.reqlog.history(now - LEARN_DAYS * 86400), now,
+                                [(c["at"], c["model"], c["before"], c["slots"], c["outcome"]) for c in changes])
+            for c in changes:  # the last one of each model stands
+                undone = c["outcome"] == "undone"
+                self.tuned[c["model"]] = (c["before"] if undone else c["slots"], c["ctx"] or 0)
+                (self._on_trial.discard if c["outcome"] else self._on_trial.add)(c["model"])
+            self._recall_knobs()
             self._reaper = asyncio.create_task(self._reap_loop())
             self._spawn(self._load_pins())
 
@@ -1259,6 +1341,286 @@ class ModelManager:
                 pass  # busy again: next time
             return
 
+    # ── number of slots (M8) ─────────────────────────────────────────────
+    def _tunable(self, model: Model) -> bool:
+        """sallama may choose its number of slots: ``self_tune: apply`` and
+        no ``parallel`` set by hand."""
+        own = self.settings.models.get(model.name.display)
+        sch = self.settings.scheduler
+        return sch.self_tune == "apply" and sch.affinity and not (own and own.parallel)
+
+    def _slot_advice(self, key: str, loaded: Loaded) -> Advice | None:
+        own = self.settings.models.get(loaded.model.name.display)
+        if loaded.extra_instance or not loaded.slots or (own and own.parallel):
+            return None
+        sch = self.settings.scheduler
+        return self.learned.slots.advise(
+            self._layout(key, loaded), loaded.spec.parallel, most=sch.slots_max,
+            base=self.model_settings(loaded.model).parallel or 1, now=time.time())
+
+    def slot_advice(self) -> list[dict]:
+        """What the rule would change now, for ``self_tune: suggest``."""
+        if self.settings.scheduler.self_tune == "off":
+            return []
+        out = []
+        for key, loaded in self._loaded.items():
+            advice = self._slot_advice(key, loaded)
+            if advice is not None:
+                out.append({"model": key, "slots": loaded.spec.parallel, "advised": advice.slots,
+                            "reason": advice.reason, "expected_tok_s": round(advice.expected, 1)})
+        return out
+
+    async def _tune_slots(self) -> None:
+        """Follow ``learn.SlotRule``: change the slots of one idle model, or
+        say what would change. Judge the last change once it can be."""
+        sch, rule, now = self.settings.scheduler, self.learned.slots, time.time()
+        if sch.self_tune == "off":
+            return
+        for key, loaded in list(self._loaded.items()):
+            slots, layout = loaded.spec.parallel, self._layout(key, loaded)
+            if key in self._on_trial and slots == self.tuned.get(key, (0, 0))[0] and rule.helps(layout, slots):
+                self._on_trial.discard(key)
+                log.info("%s: %d slots kept: %.0f tok/s in all", key, slots, rule.total(layout, slots))
+                self.reqlog.change_judged(key, slots, "kept", rule.total(layout, slots))
+            advice = self._slot_advice(key, loaded)
+            if advice is None:
+                continue
+            if sch.self_tune != "apply":
+                if (key, advice.slots) not in self._advised:
+                    self._advised.add((key, advice.slots))
+                    log.info("suggestion: %d slots for %s, not %d: %s (sallama set %s parallel %d)", advice.slots,
+                             key, slots, advice.reason, key, advice.slots)
+                continue
+            if loaded.inflight or loaded.waiting or now - loaded.last_used < UPGRADE_IDLE:
+                continue
+            if await self._change_slots(key, loaded, advice):
+                return  # one at a time
+
+    async def _change_slots(self, key: str, loaded: Loaded, advice: Advice) -> bool:
+        rule, before = self.learned.slots, loaded.spec.parallel
+        fewer = advice.slots < before
+        old = self.tuned.get(key)
+        ctx = loaded.spec.ctx_size
+        if fewer:
+            rule.refused[(key, before)] = time.time()
+        else:
+            limit = self.context_limit(loaded.model)
+            own = self.settings.models.get(loaded.model.name.display)
+            if advice.ctx > ctx:  # they share one context: long requests must fit beside each other
+                ctx = ctx if own and own.ctx_size else context_step(advice.ctx, ctx, limit)
+            if advice.ctx > ctx or not await self._fits_beside(
+                    loaded, replace(loaded.spec, parallel=advice.slots, ctx_size=ctx)):
+                rule.refused[(key, advice.slots)] = time.time() - REFUSED + NO_ROOM_RETRY
+                log.info("%s: no room for %d slots (%d tokens of context)", key, advice.slots, max(ctx, advice.ctx))
+                return False
+        advice.ctx = ctx
+        self.tuned[key] = (advice.slots, ctx)
+        log.info("%s: from %d to %d slots, context %d: %s", key, before, advice.slots, ctx, advice.reason)
+        try:
+            if not await self.reload(key, timeout=0):
+                raise TimeoutError
+        except TimeoutError:  # busy again, or gone: next time
+            self._untune(key, old)
+            if fewer:
+                rule.refused.pop((key, before), None)
+            return False
+        except Exception as exc:
+            log.warning("%s did not load with %d slots: %s", key, advice.slots, exc)
+            self._untune(key, old)
+            rule.refused[(key, advice.slots)] = time.time()
+            return True
+        if (after := self._loaded.get(key)) is not None:
+            after.last_used = loaded.last_used  # upkeep, not use
+        if fewer:
+            self._on_trial.discard(key)
+            self.reqlog.change_judged(key, before, "undone", advice.speed)
+        else:
+            self._on_trial.add(key)
+            self.reqlog.changed(key, before, advice)
+        rule.answered(key)
+        return True
+
+    # ── scheduler settings (M8 phase 4) ──────────────────────────────────
+    def _recall_knobs(self) -> None:
+        """The tuner's report and changes from before a restart."""
+        with contextlib.suppress(OSError, ValueError):
+            self.tuner_report = dict(json.loads(self._tuner_path.read_text()))
+        for c in self.reqlog.knob_changes():
+            if c["outcome"] in ("undone", "by hand"):
+                self._keep_knob(c["knob"], c["before"])
+            else:
+                self.settings.tuned[c["knob"]] = c["after"]
+        self.settings.use_tuned()
+
+    def _keep_knob(self, knob: str, before: float) -> None:
+        """Back to ``before``: an earlier change of the tuner, or the file's value."""
+        earlier = [c for c in self.reqlog.knob_changes() if c["knob"] == knob and c["outcome"] == "kept"
+                   and c["after"] == before]
+        if earlier:
+            self.settings.tuned[knob] = before
+        else:
+            self.settings.tuned.pop(knob, None)
+
+    def _tuner_due(self, now: float) -> bool:
+        if self.settings.scheduler.self_tune == "off" or not self.reqlog.on or self._tuning:
+            return False
+        here, last = time.localtime(now), time.localtime(self.tuner_report.get("at") or 0)
+        if here.tm_hour < TUNE_HOUR or here[:3] == last[:3]:
+            return False
+        return all(not l.inflight and not l.waiting and now - l.last_used >= TUNE_IDLE
+                   for l in self._loaded.values())
+
+    def _tuner_facts(self, trace: dict, gpus: list[dict]) -> dict:
+        """Per instance in the log: where it can go and what it takes there."""
+        out = {}
+        for key in dict.fromkeys(r["model"] for r in trace["requests"]):
+            name, placement = split_key(key)
+            try:
+                model = self.store.get(name)
+                spec = self.instance_spec(model, placement)
+                options = [spec] if placement else [o for o, _ in self._placements(model, spec, gpus)]
+                facts = {"options": [self.estimate(model, o, gpus) for o in options], "ctx": spec.ctx_size,
+                         "size": sum(self._file_size(p) for p in self.weight_files(model)),
+                         "pinned": not placement and self.pinned(model)}
+                # Its own or its kind's (speech: 10 minutes); else the setting being tuned.
+                facts["keep_alive"] = replace(self.settings, keep_alive=None).model_settings(name, spec.kind).keep_alive
+                need = facts["options"][0]
+                if spec.kind == "completion" and need:
+                    size, contexts = spec.ctx_size, [(spec.ctx_size, 0)]
+                    base = sum(self.estimate(model, spec, gpus, cap=False).values())
+                    while (size := size * 2) <= self.context_limit(model):
+                        larger = self.estimate(model, replace(spec, ctx_size=size), gpus, cap=False)
+                        contexts.append((size, max(0, sum(larger.values()) - base)))
+                    facts["contexts"] = contexts
+                if not placement and self.may_offload(model):
+                    layers = len(self.tensors(model).experts)
+                    facts["layers"] = layers
+                    facts["layouts"] = [
+                        (n, self.estimate(model, replace(spec, device=f"CUDA{g['index']}", cpu_moe=n), gpus))
+                        for n in [*range(OFFLOAD_STEP, layers, OFFLOAD_STEP), layers] for g in gpus]
+                out[key] = facts
+            except Exception as exc:  # no longer installed: its requests are left out
+                log.debug("tuner: %s left out: %s", key, exc)
+        return out
+
+    async def tune(self) -> dict:
+        """Run the tuner on the request log now, and act on what it says
+        (``self_tune: apply``) or report it."""
+        if not self.reqlog.on:
+            raise ValueError("the request log is off (request_log_days)")
+        if self._tuning:
+            raise ValueError("the tuner is running already")
+        self._tuning = True
+        try:
+            now, settings = time.time(), self.settings
+            gpus = await asyncio.to_thread(self._gpu_reader)
+            other = self._other_vram(gpus)
+            trace = await asyncio.to_thread(self.reqlog.trace, now - TUNE_DAYS * 86400)
+            changes = await asyncio.to_thread(self.reqlog.knob_changes)
+            apply = settings.scheduler.self_tune == "apply"
+            for c in changes:
+                if not c["outcome"] and c["knob"] in settings.by_hand:  # set by hand since: not ours to judge
+                    self.reqlog.knobs_judged(c["at"], c["outcome"] or "by hand", None)
+                    settings.tuned.pop(c["knob"], None)
+                    c["outcome"] = "by hand"
+            trial = [c for c in changes if not c["outcome"]] if apply else []
+            undone = {c["knob"] for c in changes
+                      if c["outcome"] == "undone" and now - (c["outcome_at"] or 0) < TUNE_REST * 86400}
+            knobs = {k: settings.knob(k) for k in (*tuner.KNOBS, "cooldown", "park_min_tokens")}
+            job = {**trace, "now": now, "models": await asyncio.to_thread(self._tuner_facts, trace, gpus),
+                   "totals": {g["index"]: g["total"] - other.get(g["index"], 0) for g in gpus}, "knobs": knobs,
+                   "fixed": sorted(undone | (settings.by_hand & set(tuner.KNOBS)))}
+            if trial:
+                job["trial"] = {"at": trial[-1]["at"],
+                                "before": {c["knob"]: c["before"] for c in trial if c["at"] == trial[-1]["at"]}}
+            report = {"at": now, **await self._run_tuner(job)}
+            report["before"] = {k: knobs[k] for k in report.get("change") or {}}
+            if trial and report.get("verdict"):
+                self._judge_knobs(trial[-1]["at"], job["trial"]["before"], report["verdict"])
+            elif apply and report.get("change"):
+                for knob, value in report["change"].items():
+                    self.reqlog.knob_changed(now, knob, knobs[knob], value, report["gain_s"])
+                    settings.tuned[knob] = value
+                    log.info("tuner: %s from %g to %g: saves about %.0f s a day", knob, knobs[knob], value,
+                             report["gain_s"])
+                settings.use_tuned()
+                self._refresh_keep_alive()
+                report["applied"] = True
+            elif report.get("change"):
+                log.info("tuner suggests %s: saves about %.0f s a day (sallama history)",
+                         ", ".join(f"{k} {v:g}" for k, v in report["change"].items()), report["gain_s"])
+            self.tuner_report = report
+            with contextlib.suppress(OSError):
+                self._tuner_path.write_text(json.dumps(report))
+            return report
+        finally:
+            self._tuning = False
+
+    def _judge_knobs(self, at: float, before: dict, verdict: dict) -> None:
+        self.reqlog.knobs_judged(at, verdict["outcome"], verdict["measured"])
+        log.info("tuner: the change of %s is %s (%s s a day)", ", ".join(before), verdict["outcome"],
+                 verdict["measured"])
+        if verdict["outcome"] == "undone":
+            for knob, value in before.items():
+                self._keep_knob(knob, value)
+            self.settings.use_tuned()
+            self._refresh_keep_alive()
+
+    def _refresh_keep_alive(self) -> None:
+        for item in self.running():
+            item.keep_alive = self.default_keep_alive(item.model, item.extra_instance)
+
+    async def _run_tuner(self, job: dict) -> dict:
+        """In a process of its own: minutes of arithmetic must not hold up a request."""
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-m", "sallama.tuner", stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE)
+        try:
+            out, err = await asyncio.wait_for(proc.communicate(json.dumps(job).encode()), TUNE_TIMEOUT)
+        except BaseException:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+            await proc.wait()
+            raise
+        if proc.returncode:
+            raise RuntimeError(f"tuner failed: {err.decode(errors='replace').strip()[-400:]}")
+        return json.loads(out)
+
+    async def _watch_today(self) -> None:
+        try:
+            await self.watch.run(everything=time.time() - (self.watch.state["at"] or 0) > 20 * 3600)
+        except Exception:
+            self.watch.next_at = time.time() + 3600
+            log.exception("model watch failed")
+
+    def gpu_bytes(self, name: str) -> dict[int, int]:
+        """GPU memory a loaded model's engines use now, per GPU."""
+        pids = {i.engine.pid for i in self.running() if i.model.name.display == name and i.engine.pid}
+        return {g["index"]: sum(b for p, b in g.get("pids", {}).items() if p in pids) for g in self._gpu_reader()}
+
+    async def _tune_tonight(self) -> None:
+        try:
+            await self.tune()
+        except Exception as exc:
+            log.warning("tuner: %s", exc or type(exc).__name__)
+            self.tuner_report = {**self.tuner_report, "at": time.time(), "error": str(exc) or type(exc).__name__}
+
+    def _untune(self, key: str, old: tuple[int, int] | None) -> None:
+        if old is None:
+            self.tuned.pop(key, None)
+        else:
+            self.tuned[key] = old
+
+    async def _fits_beside(self, loaded: Loaded, spec: ModelSpec) -> bool:
+        """``spec`` would fit in place of ``loaded``, unloading nothing else."""
+        gpus = await asyncio.to_thread(self._gpu_reader)
+        if not gpus:
+            return True
+        free, _ = self.free_for_decision(gpus, exclude=loaded.key)
+        for d, b in self.vram_of(loaded, gpus).items():
+            free[d] = free.get(d, 0) + b
+        return all(b <= free.get(d, 0) for d, b in self.estimate(loaded.model, spec, gpus, cap=False).items())
+
     def _freeing_soon(self, names: list[str]) -> bool:
         """Some of these loaded models will become evictable (busy or too new, not pinned)."""
         for name in names:
@@ -1613,6 +1975,12 @@ class ModelManager:
                     self.congestion_event(key, "oom_retry", victims=[victim], free_at_failure=free_now,
                                           **self._decided(key), detail=str(exc)[:300])
                     continue
+                if isinstance(exc, ImageOutOfMemory) and not spec.image_cpu:
+                    log.info("%s: no GPU memory for its image part; running that on the CPU", key)
+                    self.congestion_event(key, "oom_retry", free_at_failure=free_now, **self._decided(key),
+                                          detail="image part on the CPU")
+                    spec = replace(spec, image_cpu=True)
+                    continue
                 waitable = self._waitable(spec)
                 if waitable and fallbacks and time.monotonic() >= deadline:
                     log.info("%s did not fit within %.0f s; stepping down", key, wait or 0)
@@ -1724,7 +2092,7 @@ class ModelManager:
                         loaded.keep_alive = ka
             if alt is None:
                 try:
-                    await gate.acquire(priority)
+                    slot_wait = await gate.acquire(priority)
                 finally:
                     loaded.waiting -= 1
         finally:
@@ -1737,12 +2105,14 @@ class ModelManager:
                 yield lease
             return
         loaded.inflight += 1
+        loaded.clock.change(+1)
         wait_s = time.time() - since
         if info is not None:
             info.wait_s = wait_s
             info.served = Served(
                 key, getattr(loaded.engine, "loaded_at", 0.0) or 0.0, loaded.inflight, loaded.spec.parallel,
-                len(self._pending[key]), loaded.spec.ctx_size, loaded.spec.cpu_moe, loaded.spec.device or "")
+                len(self._pending[key]), loaded.spec.ctx_size, loaded.spec.cpu_moe, loaded.spec.device or "",
+                slot_wait, loaded.clock)
         lease = Lease(loaded, priority, wait_s)
         try:
             if session is not None and loaded.slots:
@@ -1756,6 +2126,7 @@ class ModelManager:
                 state.busy, state.used_at = False, time.time()
                 state.tokens = lease.tokens if lease.tokens >= 0 else -1
             loaded.inflight -= 1
+            loaded.clock.change(-1)
             loaded.last_used = time.time()
             gate.release()
             if loaded.keep_alive == 0 and loaded.inflight == 0:
@@ -1804,9 +2175,20 @@ class ModelManager:
         if (loaded.spec.slot_dir is None or not state.owner or state.tokens == 0
                 or 0 < state.tokens < sch.park_min_tokens):
             return
+        rule = self.learned.parks
+        if sch.self_tune != "off" and state.tokens > 0:
+            now = time.time()
+            case = rule.leaving(key, state.owner, state.client, state.tokens,
+                                self.learned.speeds.read_seconds(self._layout(key, loaded), state.tokens), now)
+            if sch.self_tune == "apply" and not rule.obey(case):
+                self.reqlog.park_skipped(key, file_name(state.owner), tokens=state.tokens, client=state.client)
+                log.info("%s: slot %d (%d tokens) not parked: unlikely to be worth it", key, i, state.tokens)
+                return
+        started = time.monotonic()
         ps = await self.parking.park_slot(key, loaded.spec.fingerprint(self._engine_id()), loaded.engine, i,
-                                          state.owner)
+                                          state.owner, client=state.client)
         if ps is not None:
+            rule.save[key].add(ps.tokens, time.monotonic() - started)
             loaded.parks += 1
             log.info("%s: parked slot %d (%d tokens) for another conversation", key, i, ps.tokens)
 
@@ -1820,6 +2202,8 @@ class ModelManager:
         state.busy = True
         try:
             switching = state.owner != session.key
+            if switching and self.learned.parks.returned(key, session.key, time.time()):
+                self.reqlog.park_missed(key, file_name(session.key), self.settings.scheduler.cooldown)
             if switching and state.tokens < 0:
                 await self._slot_tokens(loaded)
             if switching and state.tokens:
@@ -1845,12 +2229,16 @@ class ModelManager:
                 slots[j].owner, slots[j].prefix, slots[j].tokens = "", "", 0
             restored = 0
             if parked is not None and switching:
+                started = time.monotonic()
                 restored = await self.parking.restore_session(key, fp, loaded.engine, session.key, i)
                 if restored:
+                    self.learned.parks.restore[key].add(restored, time.monotonic() - started)
                     loaded.restores += 1
                     state.tokens = restored
                     log.info("%s: restored %d tokens of a parked conversation into slot %d", key, restored, i)
             state.owner, state.prefix = session.key, session.prefix
+            info = current_request.get()
+            state.client = info.label if info is not None else ""
             return i, restored
         except BaseException:
             state.busy = False
@@ -1891,6 +2279,8 @@ class ModelManager:
                 spec = replace(spec, name=loaded.spec.name, device=loaded.spec.device)
             if loaded.auto_placed and loaded.spec.cpu_moe and self.may_offload(loaded.model):
                 spec = replace(spec, cpu_moe=loaded.spec.cpu_moe)
+            if loaded.spec.image_cpu:  # for lack of room, not a setting
+                spec = replace(spec, image_cpu=True)
             if self.ctx_want.get(loaded.key, 0) > spec.ctx_size:
                 spec = replace(spec, ctx_size=loaded.spec.ctx_size)
             return spec != loaded.spec
@@ -2045,11 +2435,22 @@ class ModelManager:
                     await self._restore_full()
                 except Exception:
                     log.exception("moving a model back to the GPU failed")
+            if tick % 6 == 2 and self._tuner_due(now):
+                self._spawn(self._tune_tonight())
+            if tick % 6 == 4 and self.watch.due(now):
+                self._spawn(self._watch_today())
+            if tick % 6 == 5:
+                try:
+                    await self._tune_slots()
+                except Exception:
+                    log.exception("changing the number of slots failed")
             if tick % 6 == 1:
                 self.congestion.keep_days = self.settings.scheduler.congestion_log_days
                 self.reqlog.keep_days = self.settings.scheduler.request_log_days
                 self.reqlog.open()  # if it was turned on since
                 self.reqlog.prune()
+                self.learned.parks.keep_s = self.settings.scheduler.cooldown
+                self.learned.parks.expire(now)
                 try:
                     await self._cooldown_tick()
                 except Exception:

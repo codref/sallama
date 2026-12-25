@@ -10,8 +10,9 @@ import asyncio
 import base64
 import contextlib
 import json
-import re
+import logging
 import math
+import re
 import struct
 import time
 from datetime import datetime, timezone
@@ -21,13 +22,15 @@ from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 
 from . import __version__, audio, chat, gguf, metrics, sessions, speech
 from .config import Settings, load_settings
-from .engine import EngineError, InputTooLong, ModelUnavailable, OutOfMemory, UpstreamError
+from .engine import EngineCrashed, EngineError, InputTooLong, ModelUnavailable, OutOfMemory, UpstreamError
 from .gpu import ram_status, vram_by_pid
 from .manager import ModelManager
 from .names import ModelName
 from .pull import pull
 from .scheduler import RequestInfo, current_request
 from .store import MT_LICENSE, MT_SYSTEM, MT_TEMPLATE, Model, ModelNotFound, Store
+
+log = logging.getLogger(__name__)
 
 
 class APIError(Exception):
@@ -169,6 +172,7 @@ def _note_needs(body: dict) -> None:
                   # For the context (M7): the text to count, and room for the reply.
                   # log_text: in the order the engine reads it, for the request
                   # log, which keeps only hashes of it (reqlog.py).
+                  "body": body,  # kept only if watch.samples asks (trial.py)
                   "text": text, "log_text": log_text, "image_tokens": images * IMAGE_TOKENS, "reply": min(limit, REPLY_ROOM)}
 
 
@@ -204,6 +208,15 @@ def _usage_tokens(usage: dict | None) -> int:
     return int(usage.get("prompt_tokens") or 0) + int(usage.get("completion_tokens") or 0)
 
 
+def _worth_repeating(exc: EngineError) -> bool:
+    """Once more, then: the context can grow to hold the request, or the
+    engine crashed before it answered (the next try starts a new one)."""
+    if isinstance(exc, EngineCrashed):
+        log.warning("%s; trying once more", exc)
+        return True
+    return _grow_for(exc)
+
+
 async def _open_stream(manager: ModelManager, name: str, keep_alive, path: str, body: dict):
     """Load the model and open a streamed request to it.
 
@@ -215,8 +228,8 @@ async def _open_stream(manager: ModelManager, name: str, keep_alive, path: str, 
     _note_needs(body)
     try:
         return await _try_open(manager, name, keep_alive, path, body, requested_at)
-    except UpstreamError as exc:
-        if not _grow_for(exc):
+    except EngineError as exc:
+        if not _worth_repeating(exc):
             raise
     return await _try_open(manager, name, keep_alive, path, body, requested_at)
 
@@ -781,8 +794,8 @@ def create_app(
             try:
                 try:
                     reply, headers = await once()
-                except UpstreamError as exc:
-                    if not _grow_for(exc):
+                except EngineError as exc:
+                    if not _worth_repeating(exc):
                         raise
                     reply, headers = await once()
             except Exception as exc:

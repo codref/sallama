@@ -213,6 +213,31 @@ def set_scheduler_option(path: Path, key: str, value) -> object:
     return stored
 
 
+def set_watch_option(path: Path, key: str, value) -> object:
+    """The model watch (M9): ``enabled`` (on or off) or ``samples`` (how many requests to keep)."""
+    if key == "enabled":
+        stored: object = parse_bool(value)
+    elif key == "samples":
+        try:
+            stored = int(value)
+        except (TypeError, ValueError):
+            raise ValueError("samples must be a whole number") from None
+        if not 0 <= stored <= 500:
+            raise ValueError("samples must be between 0 and 500")
+    else:
+        raise ValueError(f"unknown watch setting {key!r}; one of: enabled, samples")
+    y, doc = _load(path)
+    section = doc.get("watch")
+    if not isinstance(section, dict):  # absent, or "watch: off"
+        off = section is not None and not parse_bool(section)
+        doc["watch"] = section = y.load("{}")
+        if off:
+            section["enabled"] = False
+    section[key] = stored
+    _write(path, y, doc)
+    return stored
+
+
 def add_priority_rule(path: Path, raw: dict) -> dict:
     """Append a rule (checked first); returns it as stored."""
     rule = Rule.parse(raw).as_dict()

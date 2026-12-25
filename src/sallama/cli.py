@@ -555,9 +555,201 @@ def cmd_history(args, settings) -> int:
             print(f"  {m['model']}: tok/s per request by slots busy: "
                   + ", ".join(f"{n}: {v:.0f}" for n, v in sorted(m["speed"].items(), key=lambda kv: int(kv[0]))))
         if m["parks"]:
-            print(f"  {m['model']}: parked {sum(m['parks'].values())} caches in {m['park_s']:.0f} s: "
-                  + ", ".join(f"{n} {k}" for k, n in sorted(m["parks"].items(), key=lambda kv: -kv[1])))
+            skipped = {k: m["parks"].pop(k, 0) for k in ("skipped", "missed")}
+            print(f"  {m['model']}: parked {sum(m['parks'].values())} caches in {m['park_s']:.0f} s"
+                  + "".join(f", {n} {k}" for k, n in sorted(m["parks"].items(), key=lambda kv: -kv[1]))
+                  + (f"; {sum(skipped.values())} not worth parking, {skipped['missed']} of them needed after all"
+                     if any(skipped.values()) else ""))
+    _print_learned(r, args.model)
     return 0
+
+
+def _knob_text(knob: str, value: float) -> str:
+    return f"{knob} {_duration(value)}"
+
+
+def _print_tuner(r: dict) -> None:
+    """The nightly tuner's last report."""
+    if not r.get("at"):
+        return
+    when = time.strftime("%m-%d %H:%M", time.localtime(r["at"]))
+    if r.get("error"):
+        print(f"tuner ({when}): failed: {r['error']}")
+        return
+    base = f"tuner ({when}, {r['requests']} requests over {r['days']:g} days): "
+    if r.get("change"):
+        change = ", ".join(f"{_knob_text(k, r['before'][k])} -> {_duration(v)}" for k, v in r["change"].items())
+        print(base + f"{change} saves about {r['gain_s']:.0f} s of waiting a day"
+              + (" (applied, on trial)" if r.get("applied") else ""))
+        if not r.get("applied"):
+            for k, v in r["change"].items():
+                print(f"  sallama scheduler {k} {_duration(v)}" if k != "keep_alive" else
+                      f"  keep_alive: {_duration(v)} in the config file")
+    elif r.get("verdict"):
+        print(base + f"the last change is {r['verdict']['outcome']}")
+    else:
+        print(base + (r.get("why_not") or "nothing to change"))
+    lost = {k: v for k, v in (r.get("lost") or {}).items() if k != "held" and abs(v) >= 1}
+    if lost:
+        words = {"load": "loading", "read": "reading lost prompts again", "write": "writing with layers in RAM",
+                 "wait": "waiting for other models"}
+        print("  lost a day, simulated: " + ", ".join(f"{v:.0f} s {words.get(k, k)}" for k, v in
+                                                    sorted(lost.items(), key=lambda kv: -kv[1])))
+
+
+def cmd_tune(args, settings) -> int:
+    """Run the nightly tuner now (M8)."""
+    r = AdminClient(settings).call("POST", "/admin/tune")
+    print(json.dumps(r, indent=1)) if args.json else _print_tuner(r)
+    return 0
+
+
+_LEVELS = {"update": "newer build", "better": "BETTER", "look": "worth a look"}
+
+
+def _print_watch(r: dict) -> None:
+    if not r["enabled"]:
+        print("the daily check for better models is off (sallama watch on)")
+        return
+    when = f"checked {_duration(time.time() - r['at'])} ago" if r["at"] else "not checked yet"
+    soon = "now" if r["running"] else f"in {_duration(max(0, r['next_at'] - time.time()))}"
+    print(f"{when}, next {soon}")
+    for name, s in r["sources"].items():
+        if s["error"]:
+            age = f"using the copy of {_duration(s['age'])} ago" if s["age"] is not None else "no copy yet"
+            print(f"  {name}: failed ({s['error']}); {age}")
+    if r["at"] and not r["findings"]:
+        print("nothing better found for the models you use")
+    for i, x in enumerate(r["findings"], 1):
+        what = x["model"] if x["level"] == "update" else f"{x['candidate']} for {x['model']}"
+        size = f", {_size(x['size'])}, {x['fit']}" if x["size"] and x["fit"] else ""
+        print(f"{i}. {_LEVELS[x['level']]}: {what}{size}{'  (new)' if x.get('new') else ''}")
+        for line in x["why"]:
+            print(f"     {line}")
+        for line in x["notes"]:
+            print(f"     note: {line}")
+        if x["pull"]:
+            print(f"     sallama pull {x['pull']}")
+    if r["held_back"]:
+        print("scored higher, but not for this machine:")
+        for x in r["held_back"]:
+            print(f"  - {x['candidate']} for {x['model']}: {x['reason']}")
+    for t in r["trials"][-3:]:
+        print(f"tried {time.strftime('%m-%d %H:%M', time.localtime(t['at']))}: {_trial_line(t)}\n  {t['file']}")
+    if r["dismissed"]:
+        print(f"{r['dismissed']} dismissed (sallama watch restore shows them again)")
+    if r["samples"]:
+        print(f"keeping your last {r['samples']} chat requests for trials ({r.get('samples_kept', 0)} so far)")
+
+
+def _trial_line(t: dict) -> str:
+    a, b = t["ours"], t["candidate"]
+
+    def side(s: dict) -> str:
+        return (f"{s['model']} {s['right']}/{s['asked']} right, {s['write_tok_s'] or '-'} tok/s, "
+                f"{s['vram'] / 1e9:.1f} GB")
+
+    return f"{side(b)}; {side(a)}"
+
+
+def cmd_watch(args, settings) -> int:
+    """Better models than ours (M9)."""
+    client = AdminClient(settings)
+    if args.action in ("show", "run"):
+        if args.action == "run" and not args.json:
+            print("asking the public lists, about half a minute…", file=sys.stderr)
+        r = client.call("GET", "/admin/watch") if args.action == "show" else client.call("POST", "/admin/watch/run")
+        print(json.dumps(r, indent=1)) if args.json else _print_watch(r)
+    elif args.action in ("on", "off"):
+        client.call("POST", "/admin/watch/set", json={"key": "enabled", "value": args.action})
+        print(f"daily check for better models: {args.action}")
+    elif args.action == "samples":
+        if args.what is None:
+            raise SystemExit("usage: sallama watch samples N   (0 stops, and deletes those kept)")
+        r = client.call("POST", "/admin/watch/set", json={"key": "samples", "value": args.what})
+        print(f"keeping the last {r['value']} chat requests, text included, on this machine" if r["value"]
+              else f"no requests are kept; {r['deleted']} deleted")
+    elif args.action == "restore":
+        print(f"{client.call('POST', '/admin/watch/dismiss', json={'restore': True})['restored']} shown again")
+    elif args.what is None:
+        raise SystemExit(f"usage: sallama watch {args.action} NUMBER|MODEL")
+    elif args.action == "dismiss":
+        r = client.call("POST", "/admin/watch/dismiss", json={"what": args.what})
+        print(f"dismissed until a newer version: {', '.join(r['dismissed'])}")
+    else:
+        return _watch_trial(client, args)
+    return 0
+
+
+def _watch_trial(client: AdminClient, args) -> int:
+    payload = {"model": args.what, "against": args.against}
+    bar = False
+    with client.http.stream("POST", "/admin/watch/trial", json=payload, timeout=None) as resp:
+        if resp.status_code >= 400:
+            resp.read()
+            raise SystemExit(f"error: {resp.json().get('error')}")
+        for line in resp.iter_lines():
+            event = json.loads(line)
+            if event.get("total"):
+                pct = 100 * event.get("completed", 0) // event["total"]
+                print(f"\r{event['status']}: {pct:3d}% of {_size(event['total'])}", end="", flush=True)
+                bar = True
+                continue
+            if bar:
+                print()
+                bar = False
+            if "error" in event:
+                raise SystemExit(f"error: {event['error']}")
+            if "result" not in event:
+                print(event.get("status", ""))
+                continue
+            t = event["result"]
+            for s in (t["ours"], t["candidate"]):
+                load = "was loaded" if s["load_s"] is None else f"loaded in {s['load_s']} s"
+                print(f"{s['model']}: {s['right']} of {s['asked']} checked questions right"
+                      + (f" (wrong: {', '.join(s['wrong'])})" if s["wrong"] else "")
+                      + (f", {s['sound']} of {s['samples']} of your requests answered in form" if s["samples"] else "")
+                      + f"; writes {s['write_tok_s'] or '-'} and reads {s['read_tok_s'] or '-'} tok/s; "
+                        f"{s['vram'] / 1e9:.1f} GB on {s['device']}, {load}")
+            print(f"answers side by side: {t['file']}")
+    return 0
+
+
+def _print_learned(r: dict, model: str | None) -> None:
+    learned = {n: v for n, v in sorted((r.get("learned") or {}).items())
+               if not model or n == model or n.startswith(model + "@")}
+    for c in r.get("changes") or []:
+        if not model or c["model"] == model:
+            result = {"kept": "kept", "undone": "undone"}.get(c["outcome"], "on trial")
+            measured = f", measured {c['measured']:.0f} tok/s" if c["measured"] else ""
+            print(f"{time.strftime('%m-%d %H:%M', time.localtime(c['at']))} {c['model']}: {c['before']} -> {c['slots']} "
+                  f"slots, {result}{measured}: {c['reason']}")
+    for c in (r.get("knob_changes") or []) if not model else []:
+        measured = f", {c['measured']:+.0f} s a day since" if c["measured"] is not None else ""
+        print(f"{time.strftime('%m-%d %H:%M', time.localtime(c['at']))} {_knob_text(c['knob'], c['before'])} -> "
+              f"{_duration(c['after'])}, {c['outcome'] or 'on trial'}{measured}: about {c['expected']:.0f} s a day expected")
+    if not model:
+        _print_tuner(r.get("tuner") or {})
+    for a in r.get("advice") or []:
+        if not model or a["model"] == model:
+            print(f"advice: {a['advised']} slots for {a['model']}, not {a['slots']}: {a['reason']} "
+                  f"(sallama set {a['model']} parallel {a['advised']}, or self_tune apply)")
+    if not learned:
+        return
+    print(f"learned (self_tune: {r['self_tune']}):")
+    for name, v in learned.items():
+        for layout, s in v.get("layouts", {}).items():
+            speeds = [f"{verb} {s[k]:.0f} tok/s" for verb, k in (("reads", "read_tok_s"), ("writes", "write_tok_s"))
+                      if k in s]
+            if len(s.get("write_in_all") or {}) > 1:
+                speeds.append("in all " + ", ".join(f"{v:.0f} with {n} busy" for n, v in s["write_in_all"].items()))
+            print(f"  {name} on {layout}: " + ", ".join(speeds))
+        p = v.get("parking")
+        if p:
+            text = f"  {name}: {100 * p['return_rate']:.0f}% of the caches that leave their slot are needed again"
+            if p["decided"]:
+                text += f"; {p['not_worth']} of {p['decided']} not worth parking, {p['gain_s']:+.0f} s against the fixed rule"
+            print(text + (" (behind it lately: not followed)" if p["behind"] else ""))
 
 
 def cmd_config(args, settings) -> int:
@@ -761,7 +953,8 @@ def main(argv: list[str] | None = None) -> int:
                                    "(substitute,cpu,refuse), substitute_after, breaker_threshold, breaker_window, "
                                    "breaker_cooldown, substitute_report (header/model), safety_adaptive, "
                                    "safety_max_gb, cpu_kinds, cpu_max_gb, auto_demote (off/suggest/apply), "
-                                   "auto_demote_threshold, congestion_log_days, request_log_days. Memory layout: offload "
+                                   "auto_demote_threshold, congestion_log_days, request_log_days, self_tune "
+                                   "(off/suggest/apply), slots_max. Memory layout: offload "
                                    "(auto/off: experts in RAM rather than unload a model in use), "
                                    "offload_max_ram_gb, offload_protect, ctx_max (e.g. 128k). Value 'default' resets one.")
     p.add_argument("key", nargs="?")
@@ -777,6 +970,17 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("history", help="request log: where the time went, what was read twice and why")
     p.add_argument("model", nargs="?")
     p.add_argument("--since", default="24h", help="window, e.g. 1h, 720h (default 24h)")
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("tune", help="replay the request log now and look for better scheduler settings")
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("watch", help="better models than the ones you use, checked daily")
+    p.add_argument("action", nargs="?", default="show",
+                   choices=["show", "run", "dismiss", "restore", "on", "off", "trial", "samples"],
+                   help="run: check now; dismiss: hide one until its next version; restore: show dismissed ones; "
+                        "trial: pull one and ask it and ours the same questions; "
+                        "samples N: keep the last N chat requests, text included, for trials (default 0)")
+    p.add_argument("what", nargs="?", help="number as listed, or model name")
+    p.add_argument("--against", help="trial: which of your models to compare it with")
     p.add_argument("--json", action="store_true")
     p = sub.add_parser("config", help="show the config, or reload it after a hand edit")
     p.add_argument("action", nargs="?", choices=["show", "reload"], default="show")
@@ -801,7 +1005,7 @@ def main(argv: list[str] | None = None) -> int:
         "serve": cmd_serve, "pull": cmd_pull, "show": cmd_show, "list": cmd_list, "rm": cmd_rm, "ps": cmd_ps,
         "load": cmd_load, "unload": cmd_unload, "reload": cmd_reload, "set": cmd_set,
         "pin": cmd_pin, "unpin": cmd_pin, "priority": cmd_priority, "scheduler": cmd_scheduler,
-        "congestion": cmd_congestion, "history": cmd_history,
+        "congestion": cmd_congestion, "history": cmd_history, "tune": cmd_tune, "watch": cmd_watch,
         "config": cmd_config, "top": cmd_top, "engine": cmd_engine, "module": cmd_module, "import-ollama": cmd_import,
     }
     return handler[args.command](args, settings)

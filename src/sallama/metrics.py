@@ -10,6 +10,7 @@ Dashboard: deploy/monitoring/.
 from __future__ import annotations
 
 import time
+from collections import Counter
 
 from .stats import BUCKETS
 
@@ -165,6 +166,15 @@ def render(manager, gpus: list[dict], ram: dict) -> str:
         parked_slots.append(({"model": model}, int(s.get("slots") or 0)))
     w.family("parked_bytes", "gauge", "Size of parked prompt caches.", parked_bytes)
     w.family("parked_slots", "gauge", "Parked prompt caches (slots).", parked_slots)
+
+    # ── better models (M9) ───────────────────────────────────────────────
+    watch = getattr(manager, "watch", None)
+    if watch is not None and watch.settings.watch.enabled:
+        levels = Counter(x["level"] for x in watch.findings())
+        w.family("better_models", "gauge", "Models the daily check found for us and nobody dismissed (level label).",
+                 [({"level": level}, levels.get(level, 0)) for level in ("update", "better", "look")])
+        w.family("watch_checked_timestamp_seconds", "gauge", "When the last check for better models ended.",
+                 [({}, watch.state["at"])] if watch.state["at"] else [])
 
     # ── hardware ─────────────────────────────────────────────────────────
     w.family("gpu_memory_used_bytes", "gauge", "GPU memory used (all processes).",

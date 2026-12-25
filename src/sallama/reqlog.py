@@ -53,7 +53,7 @@ CREATE TABLE IF NOT EXISTS requests (
   prompt_tokens INTEGER, cached_tokens INTEGER, gen_tokens INTEGER, restored INTEGER,
   slot INTEGER, slots_busy INTEGER, slots INTEGER, queued INTEGER, ctx INTEGER, cpu_moe INTEGER,
   device TEXT, loaded_at REAL, vision INTEGER, tools INTEGER,
-  again INTEGER, cause TEXT, blocks BLOB);
+  again INTEGER, cause TEXT, blocks BLOB, busy_avg REAL, slot_wait_s REAL);
 CREATE INDEX IF NOT EXISTS requests_at ON requests (at);
 CREATE TABLE IF NOT EXISTS loads (at REAL, model TEXT, ok INTEGER, seconds REAL);
 CREATE INDEX IF NOT EXISTS loads_at ON loads (at);
@@ -61,13 +61,23 @@ CREATE TABLE IF NOT EXISTS unloads (at REAL, model TEXT, reason TEXT);
 CREATE INDEX IF NOT EXISTS unloads_at ON unloads (at);
 CREATE TABLE IF NOT EXISTS parks (
   at REAL, model TEXT, cache BLOB, at_unload INTEGER, tokens INTEGER, bytes INTEGER, seconds REAL,
-  outcome TEXT, outcome_at REAL);
+  outcome TEXT, outcome_at REAL, client TEXT, restore_s REAL);
 CREATE INDEX IF NOT EXISTS parks_at ON parks (at);
 CREATE INDEX IF NOT EXISTS parks_cache ON parks (model, cache);
+CREATE TABLE IF NOT EXISTS changes (
+  at REAL, model TEXT, slots INTEGER, before INTEGER, ctx INTEGER, reason TEXT, speed REAL, expected REAL,
+  measured REAL, outcome TEXT, outcome_at REAL);
+CREATE INDEX IF NOT EXISTS changes_at ON changes (at);
+CREATE TABLE IF NOT EXISTS knobs (
+  at REAL, knob TEXT, before REAL, after REAL, expected REAL, measured REAL, outcome TEXT, outcome_at REAL);
+CREATE INDEX IF NOT EXISTS knobs_at ON knobs (at);
 CREATE TABLE IF NOT EXISTS speech_work (at REAL, model TEXT, device TEXT, audio_s REAL, bytes INTEGER, oom INTEGER);
 CREATE INDEX IF NOT EXISTS speech_work_at ON speech_work (at);
 """
-TABLES = ("requests", "loads", "unloads", "parks", "speech_work")
+# Columns added since the first version, for a file made by it.
+ADDED = {"requests": {"busy_avg": "REAL", "slot_wait_s": "REAL"},
+         "parks": {"client": "TEXT", "restore_s": "REAL"}}
+TABLES = ("requests", "loads", "unloads", "parks", "speech_work", "changes", "knobs")
 
 
 @dataclass
@@ -91,6 +101,9 @@ class Served:
     ctx: int = 0
     cpu_moe: int = 0
     device: str = ""
+    slot_wait_s: float = 0.0  # of its wait, the part for a slot (the rest: a load)
+    clock: object = None  # learn.BusyClock of the engine
+    busy_avg: float = 0.0  # requests running at once while it was written
 
 
 @dataclass
@@ -119,6 +132,11 @@ class RequestLog:
             os.close(os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600))
             with closing(self._connect()) as db, db:
                 db.executescript(SCHEMA)
+                for table, columns in ADDED.items():
+                    have = {r[1] for r in db.execute(f"PRAGMA table_info({table})")}
+                    for name, kind in columns.items():
+                        if name not in have:
+                            db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
                 db.execute("INSERT OR IGNORE INTO meta VALUES ('salt', ?)", (os.urandom(16),))
                 self._salt = db.execute("SELECT value FROM meta WHERE key = 'salt'").fetchone()[0]
                 self._remember(db)
@@ -267,18 +285,100 @@ class RequestLog:
             restored=e.restored, slot=e.slot, slots_busy=served.slots_busy, slots=served.slots,
             queued=served.queued, ctx=served.ctx, cpu_moe=served.cpu_moe, device=served.device,
             loaded_at=served.loaded_at, vision=int(bool(needs.get("vision"))), tools=int(bool(needs.get("tools"))),
-            again=again, cause=cause, blocks=b"".join(blocks) or None, **{"class": e.priority})
+            again=again, cause=cause, blocks=b"".join(blocks) or None, busy_avg=round(served.busy_avg, 2),
+            slot_wait_s=round(served.slot_wait_s, 3), **{"class": e.priority})
 
-    def parked(self, model: str, cache: str, *, tokens: int, nbytes: int, seconds: float, at_unload: bool) -> None:
+    def parked(self, model: str, cache: str, *, tokens: int, nbytes: int, seconds: float, at_unload: bool,
+               client: str = "") -> None:
         if self.on:
             self._insert("parks", at=time.time(), model=model, cache=self.digest(cache), at_unload=int(at_unload),
-                         tokens=tokens, bytes=nbytes, seconds=round(seconds, 3), outcome="")
+                         tokens=tokens, bytes=nbytes, seconds=round(seconds, 3), outcome="", client=client)
 
-    def park_ended(self, model: str, cache: str, outcome: str) -> None:
-        """``restored``, ``replaced`` (parked again), ``expired``, ``discarded`` or ``failed``."""
+    def park_ended(self, model: str, cache: str, outcome: str, seconds: float = 0.0) -> None:
+        """``restored`` (in ``seconds``), ``replaced`` (parked again), ``expired``, ``discarded`` or ``failed``."""
         if self.on:
-            self._put("UPDATE parks SET outcome = ?, outcome_at = ? WHERE model = ? AND cache = ? AND outcome = ''",
-                      (outcome, time.time(), model, self.digest(cache)))
+            self._put("UPDATE parks SET outcome = ?, outcome_at = ?, restore_s = ? "
+                      "WHERE model = ? AND cache = ? AND outcome = ''",
+                      (outcome, time.time(), round(seconds, 3), model, self.digest(cache)))
+
+    def park_skipped(self, model: str, cache: str, *, tokens: int, client: str = "") -> None:
+        """Not worth parking, says the learned rule (learn.py): ``skipped``,
+        or ``missed`` once its conversation comes back."""
+        if self.on:
+            self._insert("parks", at=time.time(), model=model, cache=self.digest(cache), at_unload=0,
+                         tokens=tokens, bytes=0, seconds=0.0, outcome="skipped", client=client)
+
+    def park_missed(self, model: str, cache: str, within: float) -> None:
+        if self.on:
+            now = time.time()
+            self._put("UPDATE parks SET outcome = 'missed', outcome_at = ? "
+                      "WHERE model = ? AND cache = ? AND outcome = 'skipped' AND at >= ?",
+                      (now, model, self.digest(cache), now - within))
+
+    def changed(self, model: str, before: int, advice) -> None:
+        """The number of slots, by ``learn.SlotRule``: what for, and what it should give."""
+        if self.on:
+            self._insert("changes", at=time.time(), model=model, slots=advice.slots, before=before, ctx=advice.ctx,
+                         reason=advice.reason, speed=round(advice.speed, 1), expected=round(advice.expected, 1),
+                         outcome="")
+
+    def change_judged(self, model: str, slots: int, outcome: str, measured: float | None) -> None:
+        """``kept`` or ``undone`` (it wrote no faster in all, or did not load)."""
+        if self.on:
+            self._put("UPDATE changes SET outcome = ?, outcome_at = ?, measured = ? "
+                      "WHERE model = ? AND slots = ? AND outcome != 'undone'",
+                      (outcome, time.time(), measured and round(measured, 1), model, slots))
+
+    def changes(self, since: float = 0.0) -> list[dict]:
+        """Oldest first."""
+        return self._read("SELECT * FROM changes WHERE at >= ? ORDER BY at", since)
+
+    def _read(self, sql: str, *args) -> list[dict]:
+        if not self.path.exists():
+            return []
+        try:
+            with closing(sqlite3.connect(f"{self.path.resolve().as_uri()}?mode=ro", uri=True, timeout=10)) as db:
+                db.row_factory = sqlite3.Row
+                return [dict(r) for r in db.execute(sql, args)]
+        except sqlite3.Error as exc:
+            log.warning("cannot read the request log: %s", exc)
+            return []
+
+    def knob_changed(self, at: float, knob: str, before: float, after: float, expected: float) -> None:
+        """A scheduler setting, by the nightly tuner. One night's changes share ``at``."""
+        if self.on:
+            self._insert("knobs", at=at, knob=knob, before=before, after=after, expected=expected, outcome="")
+
+    def knobs_judged(self, at: float, outcome: str, measured: float | None) -> None:
+        """``kept``, ``undone`` or ``by hand`` (somebody set one of them since)."""
+        if self.on:
+            self._put("UPDATE knobs SET outcome = ?, outcome_at = ?, measured = ? WHERE at = ?",
+                      (outcome, time.time(), measured, at))
+
+    def knob_changes(self, since: float = 0.0) -> list[dict]:
+        return self._read("SELECT * FROM knobs WHERE at >= ? ORDER BY at, knob", since)
+
+    def trace(self, since: float) -> dict:
+        """What ``tuner.build`` replays."""
+        requests = self._read(
+            "SELECT at, served_by AS model, client, class AS prio, session, seconds, wait_s AS wait, prompt_ms, gen_ms, "
+            "prompt_tokens AS prompt, cached_tokens AS cached, gen_tokens AS gen, again, cause, cpu_moe AS moe "
+            "FROM requests WHERE at >= ? AND ok ORDER BY at", since)
+        for r in requests:
+            r["session"] = r["session"].hex() if r["session"] else ""
+        loads = self._read("SELECT at, model, seconds FROM loads WHERE at >= ? AND ok ORDER BY at", since)
+        unloads = self._read("SELECT at, model, reason FROM unloads WHERE at >= ? ORDER BY at", since)
+        return {"requests": requests, "loads": [list(r.values()) for r in loads],
+                "unloads": [list(r.values()) for r in unloads]}
+
+    def usage(self, since: float, but: str = "") -> list[dict]:
+        """What each model is asked to do (watch.py), the busiest first."""
+        return self._read(
+            "SELECT model, count(*) AS requests, sum(prompt_ms + gen_ms) / 1000.0 AS busy_s, avg(tools) AS tools, "
+            "avg(vision) AS vision, max(prompt_tokens + gen_tokens) AS longest, "
+            "1000.0 * sum(CASE WHEN gen_ms > 0 THEN gen_tokens ELSE 0 END) / nullif(sum(gen_ms), 0) AS tok_s "
+            "FROM requests WHERE at >= ? AND ok AND client IS NOT ? GROUP BY model ORDER BY busy_s DESC, requests DESC",
+            since, but)
 
     def speech(self, model: str, device: str, audio_s: float, nbytes: int, oom: bool) -> None:
         if self.on:
@@ -286,6 +386,25 @@ class RequestLog:
                          bytes=int(nbytes), oom=int(oom))
 
     # ── reading ──────────────────────────────────────────────────────────
+    def history(self, since: float, limit: int = 5000) -> tuple[list, list]:
+        """What ``learn.Learned.replay`` takes: the latest requests and caches
+        that left a slot for another conversation, oldest first."""
+        if not self.on:
+            return [], []
+        try:
+            with closing(self._connect()) as db:
+                requests = db.execute(
+                    "SELECT served_by, device, cpu_moe, prompt_tokens, cached_tokens, prompt_ms, gen_tokens, gen_ms, "
+                    "restored, coalesce(busy_avg, 0), coalesce(slot_wait_s, 0), at FROM requests WHERE at >= ? AND ok AND (prompt_ms > 0 OR gen_ms > 0) "
+                    "ORDER BY at DESC LIMIT ?", (since, limit)).fetchall()
+                parks = db.execute(
+                    "SELECT at, model, client, tokens, seconds, restore_s, outcome FROM parks "
+                    "WHERE at >= ? AND NOT at_unload ORDER BY at DESC LIMIT ?", (since, limit)).fetchall()
+        except sqlite3.Error as exc:
+            log.warning("cannot read the request log: %s", exc)
+            return [], []
+        return [((r[0], r[1], r[2]), *r[3:]) for r in reversed(requests)], parks[::-1]
+
     def summary(self, since: float, model: str | None = None) -> dict:
         """Per model since ``since``: requests, waits, tokens read and read
         again by cause, speed by busy slots, loads, and what parking gave."""
@@ -320,8 +439,9 @@ class RequestLog:
                     "GROUP BY model, cause", args):
                 entry(name)["again"][cause] = {"requests": n, "tokens": tokens}
             for name, busy, tokens, ms in db.execute(
-                    "SELECT model, slots_busy, sum(gen_tokens), sum(gen_ms) FROM requests "
-                    f"WHERE {where} AND gen_ms > 0 AND slots_busy > 0 GROUP BY model, slots_busy", args):
+                    "SELECT model, CAST(round(coalesce(nullif(busy_avg, 0), slots_busy)) AS INTEGER) AS busy, "
+                    f"sum(gen_tokens), sum(gen_ms) FROM requests WHERE {where} AND gen_ms > 0 AND slots_busy > 0 "
+                    "GROUP BY model, busy", args):
                 entry(name)["speed"][busy] = round(1000 * tokens / ms, 1)
             for name, n, s in db.execute(
                     f"SELECT model, count(*), sum(seconds) FROM loads WHERE {where} AND ok GROUP BY model", args):

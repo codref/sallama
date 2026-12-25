@@ -119,6 +119,7 @@ def create_admin_app(settings: Settings, store: Store, manager: ModelManager) ->
             "move_to_fit": sch.move_to_fit, "load_wait": sch.load_wait,
             "affinity": sch.affinity, "park_min_tokens": sch.park_min_tokens,
             "congestion_log_days": sch.congestion_log_days, "request_log_days": sch.request_log_days,
+            "self_tune": sch.self_tune, "slots_max": sch.slots_max,
             "safety_adaptive": sch.safety_adaptive,
             "safety_max_gb": sch.safety_max_bytes / 1e9,
             "on_congestion": ",".join(sch.on_congestion), "substitute_after": sch.substitute_after,
@@ -309,7 +310,64 @@ def create_admin_app(settings: Settings, store: Store, manager: ModelManager) ->
         """The request log over the last ``since`` seconds, per model (M8)."""
         start = time.time() - max(1.0, since)
         return {**await asyncio.to_thread(manager.reqlog.summary, start, model), "window": since,
-                "path": str(manager.reqlog.path), "keep_days": settings.scheduler.request_log_days}
+                "path": str(manager.reqlog.path), "keep_days": settings.scheduler.request_log_days,
+                "self_tune": settings.scheduler.self_tune, "learned": manager.learned.summary(),
+                "advice": manager.slot_advice(), "tuner": manager.tuner_report,
+                "knob_changes": await asyncio.to_thread(manager.reqlog.knob_changes, start),
+                "changes": await asyncio.to_thread(manager.reqlog.changes, start)}
+
+    @app.post("/admin/tune")
+    async def tune():
+        """Run the nightly tuner now (tuner.py); its changes follow ``self_tune``."""
+        return await manager.tune()
+
+    @app.get("/admin/watch")
+    async def watch():
+        """Better models than ours, as of the last daily check (M9)."""
+        return {**manager.watch.report(), "samples_kept": len(await asyncio.to_thread(manager.samples.read))}
+
+    @app.post("/admin/watch/run")
+    async def watch_run():
+        """Check now: about half a minute."""
+        return await manager.watch.run()
+
+    @app.post("/admin/watch/dismiss")
+    async def watch_dismiss(request: Request):
+        """{"what": number, candidate or our model} hides it until its
+        next version; {"restore": true} shows all again."""
+        data = await body(request)
+        if data.get("restore"):
+            return {"restored": manager.watch.restore()}
+        return {"dismissed": manager.watch.dismiss(str(data.get("what") or ""))}
+
+    @app.post("/admin/watch/set")
+    async def watch_set(request: Request):
+        """{"key": "enabled" | "samples", "value": ...}, saved to the config.
+        Turning samples off deletes the ones kept."""
+        data = await body(request)
+        key = str(data.get("key", ""))
+        stored = config_edit.set_watch_option(settings.config_path, key, data.get("value"))
+        settings.apply(load_settings(settings.config_path))
+        gone = await asyncio.to_thread(manager.samples.clear) if key == "samples" and stored == 0 else 0
+        return {"key": key, "value": stored, "deleted": gone}
+
+    @app.post("/admin/watch/trial")
+    async def watch_trial(request: Request):
+        """{"model": candidate, "against": ours}: pull it and ask both the same
+        questions. Streams progress like a pull; the last line has the result."""
+        data = await body(request)
+        candidate, against = manager.watch.pair(str(data.get("model") or ""), data.get("against"))
+
+        async def events():
+            try:
+                async for event in manager.trial.run(candidate, against):
+                    if "result" in event:
+                        manager.watch.add_trial(event["result"])
+                    yield json.dumps(event) + "\n"
+            except Exception as exc:
+                yield json.dumps({"error": str(exc) or type(exc).__name__}) + "\n"
+
+        return StreamingResponse(events(), media_type="application/x-ndjson")
 
     @app.post("/admin/congestion/apply")
     async def congestion_apply(request: Request):
