@@ -22,6 +22,8 @@ import time
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 
+from .layout import layer_devices
+
 # Highest first. Speech is above everything (live audio cannot wait).
 PRIORITIES = ("speech", "interactive", "helper", "batch")
 # How much a recent request of each class counts when deciding what to keep.
@@ -208,6 +210,11 @@ CUDA_CONTEXT = 350 * 2**20  # per GPU an engine uses
 COMPUTE_BUFFER = 600 * 2**20  # scratch for one batch, roughly; measured values replace it
 CONTEXT_BUFFER = 3072  # and it grows with the context: bytes per token (128k: 400 MB)
 OFFLOAD_BUFFER = 400 * 2**20  # the larger batches used with experts in RAM (engine.OFFLOAD_ARGS)
+# For a split over two GPUs, on each card (gemma4:26b, 2026-12-26): scratch,
+# and what a draft model adds on the first and on the last, by the size of the
+# batches: usual, or the larger ones used with experts in RAM.
+SPLIT_BUFFER = {False: 300 * 2**20, True: 600 * 2**20}
+SPLIT_DRAFT = {False: (300 * 2**20, 410 * 2**20), True: (750 * 2**20, 1140 * 2**20)}
 _KV_BYTES = {"f32": 4.0, "f16": 2.0, "bf16": 2.0, "q8_0": 34 / 32, "q5_1": 24 / 32, "q5_0": 22 / 32,
              "q4_1": 20 / 32, "q4_0": 18 / 32, "iq4_nl": 18 / 32}
 
@@ -315,6 +322,30 @@ def estimate_vram(
         compute += OFFLOAD_BUFFER
     ratio = split_ratio(extra_args, devices, totals)
     return {d: int((weights + extras + kv) * r + CUDA_CONTEXT + compute) for d, r in ratio.items()}
+
+
+def estimate_split(
+    meta: dict, *, layers: tuple[int, ...], experts: tuple[int, ...], output: int, image: int, draft: int,
+    ctx: int, parallel: int, extra_args: list[str], devices: list[int], split: tuple[int, ...], cpu_moe: int = 0,
+    recurrent: frozenset[int] = frozenset(),
+) -> dict[int, int]:
+    """``estimate_vram`` for a split sallama chooses, layer by layer: the
+    experts left in RAM are those of the first layers, so they free the first
+    GPU. ``image``: the image part, there too; ``draft``: the draft model's
+    weights, with the output on the last GPU. Up to 0.4 GB above what
+    gemma4:26b took in five splits, never below (2026-12-26)."""
+    kv = kv_bytes(meta, ctx, parallel, extra_args, recurrent=recurrent) / max(1, len(layers))
+    fixed = CUDA_CONTEXT + SPLIT_BUFFER[bool(cpu_moe)] + ctx * CONTEXT_BUFFER
+    need = [float(fixed)] * len(devices)
+    for i, d in enumerate(layer_devices(len(layers), split)):
+        need[d] += layers[i] + kv - (experts[i] if i < min(cpu_moe, len(experts)) else 0)
+    need[0] += image
+    need[-1] += output + draft
+    if draft:
+        first, last = SPLIT_DRAFT[bool(cpu_moe)]
+        need[0] += first
+        need[-1] += last
+    return {d: int(b) for d, b in zip(devices, need)}
 
 
 # ── eviction ─────────────────────────────────────────────────────────────────

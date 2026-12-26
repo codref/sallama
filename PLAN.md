@@ -1631,6 +1631,37 @@ single self-reported score; one trial ending in a switch or a reasoned no.
 **Later, only if the numbers ask for it**: vLLM engine for safetensors models
 with high concurrency.
 
+**M7 fix (2026-12-26): layouts over two GPUs; built, not deployed.** On
+2026-12-25 gemma4:26b ran with the experts of 18 layers in RAM for 1,099
+requests: prompts at 182 tok/s instead of 2,798, 2,718 s of reading. 91% of
+that was two runs of 40 minutes that did not need it.
+
+- **Why**: when the configured split (70/30) did not fit, only one GPU was
+  tried. GPU1 was taken for having more room, but its link is PCIe x4, and the
+  experts in RAM are copied over it for every prompt, however short (about 1 s).
+  And it moved back only after 60 s without requests: they were 0.4 s apart.
+- **Measured** (430-440-token prompt, writing): 18 layers in RAM on GPU1 1.08 s, 59
+  tok/s; 21 on GPU0 0.41 s, 69; both cards 50/50 0.11 s, 131; 70/30 0.10 s,
+  135. `GGML_OP_OFFLOAD_MIN_BATCH` (experts computed on the CPU instead of
+  copied): 0.74 s, but slower from about 1,000 tokens; not used.
+- **Layouts** (`layout.layouts`, `cheapest`): every split of two GPUs in steps
+  of 5%, and each GPU alone, with 0, 3, 6... layers of experts in RAM, ordered by
+  what they cost a request: the copy over the link of the GPU that holds each
+  layer, and slower writing. The first that fits is taken; between equals the
+  split nearest the configured one. `gpu.py` reads the link's speed.
+- **Estimate** (`estimate_split`): layer by layer from the file. With experts
+  in RAM the larger batches also grow the draft model's buffers (0.6 to 1.7 GB
+  over both cards): missed at first, and a layout did not fit.
+- **Moving back** (`_restore_full`): models unused for `offload_protect` count
+  as room; a model in steady use reloads between two requests if at least a
+  third of its layers come back. New requests wait up to 20 s for the running
+  ones, else it is tried again after `offload_protect`.
+- **On the box** (private manager, real engines, the free memory of that day):
+  14:01 both cards 50/50, nothing in RAM, 0.12 s and 121 tok/s; 16:26 40/60 with
+  9 layers, 0.27 s and 79 tok/s; 17:39 as before, memory was really short. Under
+  two clients without pauses it moved back in 4.6 s; the longest request took
+  4.2 s. 393 tests pass. **To do**: deploy (restart the service).
+
 ## 9. Testing
 
 ### 9.1 sallm prompt-cache changes (done and measured 2026-12-12)

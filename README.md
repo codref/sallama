@@ -251,10 +251,14 @@ memory at all.
 
 **More models loaded, longer contexts.** Before any of the above, a
 mixture-of-experts model (gemma4:26b, qwen4:35b-a3b) that would push out a
-model used in the last 10 minutes goes on one GPU with just enough of its
-experts in RAM instead, slower to write but loaded beside the others; it
-moves back when there is room and nobody waits for it. Dense models are never
-split this way (they would run several times slower). Chat contexts start at
+model used in the last 10 minutes is laid out another way instead: over both
+GPUs with another split if that fits (as fast), else with some of its experts
+in RAM, slower but loaded beside the others. Of the layouts that fit it takes
+the one that slows requests least, counting how fast each GPU's PCIe link is.
+It moves back when there is room (models unused for 10 minutes count as room):
+while idle, or, when it gains much, between two requests, which then wait a
+few seconds. Dense models never go partly to RAM this way (they would run
+several times slower). Chat contexts start at
 their configured size and double when a request needs more, up to `ctx_max`
 (128k) or the model's own limit: the conversation's cache is parked and
 restored, so only the new text is read. The size lasts until the model

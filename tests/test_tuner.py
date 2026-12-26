@@ -90,6 +90,16 @@ def test_experts_go_to_ram_beside_a_model_in_use_and_come_back():
     assert run(job([*busy, *later], facts)).parts["write"] < 5.0 * len(later)
 
 
+def test_a_model_in_steady_use_moves_back_when_it_gains_much():
+    """Requests 20 s apart: never idle for a minute, as on 2026-12-25."""
+    def written(layers):
+        facts = {"a": Facts([{0: 10 * GB}], keep_alive=300.0),
+                 "m": Facts([{0: 12 * GB}], layouts=[(3, {0: 5 * GB})], layers=layers, slow=layers / 3)}  # as slow either way
+        return run(job([req(0, "a"), *[req(t, "m") for t in range(100, 2000, 20)]], facts)).parts["write"]
+
+    assert 0 < written(6) < written(30)  # 3 of 6 layers are worth a reload, 3 of 30 are not
+
+
 def test_a_long_prompt_reloads_with_a_larger_context():
     facts = {"a": Facts([{0: 10 * GB}], ctx=32768, contexts=[(32768, 0), (65536, 2 * GB)])}
     assert run(job([req(0), req(100, prompt=50000), req(200)], facts)).loads["a"] == 2

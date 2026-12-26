@@ -97,6 +97,11 @@ def model_store(tmp: Path) -> Store:
 GB = 10**9
 
 
+def split_evenly(size: int, devices: list[int], split: tuple[int, ...] = ()) -> dict[int, int]:
+    """Bytes per GPU: by ``split`` (%), else the same on each."""
+    return {d: size * p // 100 for d, p in zip(devices, split)} if split else {d: size // len(devices) for d in devices}
+
+
 class FakeGpuHost:
     """GPU memory as a ledger, for scheduler tests that need real contention.
 
@@ -124,6 +129,7 @@ class FakeGpuHost:
         self.fit = fit
         self.expert_layer: dict[str, int] = {}  # model: bytes of experts per layer (--n-cpu-moe leaves them in RAM)
         self.external: dict[int, int] = {}
+        self.links: dict[int, float] = {}  # bytes/s between RAM and a GPU
         self.engines: list = []
         self.before_alloc = None
         self.next_pid = 5000
@@ -140,7 +146,7 @@ class FakeGpuHost:
         for gpu, total in sorted(self.totals.items()):
             pids = {e.pid: e.vram[gpu] for e in self.engines if e.alive and e.vram.get(gpu)}
             out.append({"index": gpu, "name": "fake", "total": total, "used": self.used(gpu),
-                        "util": 0, "temp": 40, "pids": pids})
+                        "util": 0, "temp": 40, "pids": pids, "link": self.links.get(gpu)})
         return out
 
     def read(self) -> list[dict]:
@@ -194,13 +200,13 @@ class FakeGpuEngine:
             self.vram = {}
         else:
             devs = devices_of(self.spec.device, len(self.host.totals))
-            share = self.size() // len(devs)
-            short = {d: share - self.host.free(d) for d in devs if share > self.host.free(d)}
+            need = split_evenly(self.size(), devs, self.spec.split)
+            short = {d: b - self.host.free(d) for d, b in need.items() if b > self.host.free(d)}
             if short and not self.host.fit:
                 raise OutOfMemory(f"{self.spec.name} does not fit in free GPU memory "
                                   f"(cudaMalloc failed: out of memory on {sorted(short)})")
-            self.vram = {d: min(share, max(0, self.host.free(d))) for d in devs}
-            on_gpu = sum(self.vram.values()) / (share * len(devs))
+            self.vram = {d: min(b, max(0, self.host.free(d))) for d, b in need.items()}
+            on_gpu = sum(self.vram.values()) / sum(need.values())
             n = self.host.layers
             self._offload = (int(n * on_gpu), n)
         self.host.next_pid += 1

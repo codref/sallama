@@ -103,6 +103,8 @@ class Tensors:
     experts: tuple[int, ...] = ()  # bytes of mixture-of-experts weights, per layer ((): a dense model)
     recurrent: frozenset[int] = field(default_factory=frozenset)  # layers without a KV cache (state-space)
     host: int = 0  # per-layer embeddings: llama-server keeps them in RAM
+    layers: tuple[int, ...] = ()  # bytes of each layer, experts included
+    output: int = 0  # what comes after the layers, on the last GPU (the embeddings, when they serve as output)
 
     def offloaded(self, layers: int) -> int:
         """Bytes ``--n-cpu-moe layers`` keeps in RAM (the first layers go first)."""
@@ -136,20 +138,28 @@ def read_tensors(path: str | Path) -> Tensors:
     found.sort()
     ends = [offset for offset, _ in found[1:]] + [path.stat().st_size - data]
     experts: dict[int, int] = {}
+    layers: dict[int, int] = {}
+    outside: dict[str, int] = {}
     recurrent, host = set(), 0
     for (offset, name), end in zip(found, ends):
         m = _LAYER.match(name)
         if m is None:
             if name.startswith("per_layer_token_embd"):
                 host += end - offset
+            else:
+                outside[name] = end - offset
             continue
         layer, part = int(m[1]), m[2]
+        layers[layer] = layers.get(layer, 0) + end - offset
         if "_exps" in part:
             experts[layer] = experts.get(layer, 0) + end - offset
         elif part.startswith("ssm_"):
             recurrent.add(layer)
     per_layer = tuple(experts.get(i, 0) for i in range(max(experts) + 1)) if experts else ()
-    return Tensors(per_layer, frozenset(recurrent), host)
+    embeddings = outside.pop("token_embd.weight", 0)  # in RAM, unless they are the output too
+    output = sum(outside.values()) + (0 if "output.weight" in outside else embeddings)
+    return Tensors(per_layer, frozenset(recurrent), host,
+                   tuple(layers.get(i, 0) for i in range(max(layers) + 1)) if layers else (), output)
 
 
 def architecture(meta: dict) -> str:

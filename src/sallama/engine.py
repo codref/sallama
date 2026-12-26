@@ -131,6 +131,9 @@ class ModelSpec:
     # Mixture-of-experts models: how many layers keep their experts in RAM
     # (M7, layout.py). 0: none, or whatever extra_args say.
     cpu_moe: int = 0
+    # Share of each GPU (%) when sallama chose it, in place of the
+    # --tensor-split in extra_args.
+    split: tuple[int, ...] = ()
     # The part that reads images runs on the CPU: the last resort when it does
     # not fit next to the model. Slower for images only.
     image_cpu: bool = False
@@ -155,6 +158,8 @@ class ModelSpec:
                str(self.projector or ""), self.extra_args, engine]
         if self.cpu_moe:
             key.append(self.cpu_moe)
+        if self.split:
+            key.append(["split", *self.split])
         if self.image_cpu:
             key.append("image_cpu")
         return self._hash(key)
@@ -287,8 +292,10 @@ def build_argv(spec: ModelSpec, binary: str, port: int) -> list[str]:
     extra = list(spec.extra_args)
     if spec.cpu_moe:
         argv += ["--n-gpu-layers", "99", "--n-cpu-moe", str(spec.cpu_moe), *OFFLOAD_ARGS]
-    if spec.device and "," not in spec.device:
+    if spec.split or (spec.device and "," not in spec.device):
         extra = _without_flag(extra, *SPLIT_FLAGS)
+    if spec.split:
+        argv += ["--tensor-split", ",".join(map(str, spec.split))]
     return argv + extra
 
 

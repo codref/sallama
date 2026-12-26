@@ -41,6 +41,7 @@ import sys
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field, replace
 
+from .layout import UPGRADE_SHARE
 from .scheduler import WEIGHT, Resident, choose_victims
 
 MIN = 60.0
@@ -85,7 +86,7 @@ class Facts:
     """What the simulator knows of a model."""
 
     options: list[dict]  # GPU -> bytes, by placement, the preferred first; [{}]: on the CPU
-    layouts: list[tuple[int, dict]] = field(default_factory=list)  # (layers of experts in RAM, GPU -> bytes)
+    layouts: list[tuple[int, dict]] = field(default_factory=list)  # (layers of experts in RAM, GPU -> bytes), best first
     layers: int = 0  # with experts
     contexts: list[tuple[int, int]] = field(default_factory=list)  # (tokens, bytes more than the default)
     ctx: int = 0
@@ -244,7 +245,7 @@ class Simulator:
         if facts.layouts and (in_use or not choice.enough):
             idle = [x for x in residents if not (x.pinned or x.busy) and now - x.last_used >= protect
                     and now - x.loaded_at >= self.knobs["min_residency"]]
-            for moe, small in facts.layouts:  # the fewest first
+            for moe, small in facts.layouts:  # the best first
                 small = grown(small)
                 c = choose_victims(small, free, idle, now, priority=r.prio,
                                    min_residency=self.knobs["min_residency"])
@@ -265,14 +266,20 @@ class Simulator:
         return seat(need, 0, now + wait), wait
 
     def _move_back(self, name: str, s: Seat, now: float) -> None:
-        """A model partly in RAM went back to the GPU while nobody used it, if
-        there was room (``manager._restore_full``)."""
-        protect = self.knobs["offload_protect"]
-        at = max(s.last + UPGRADE_IDLE, s.at + protect)
-        if s.ends or at > now or at >= s.last + protect:
-            return
-        more = next((extra for tokens, extra in self.job.facts[name].contexts if tokens == s.ctx), 0)
-        for option in self.job.facts[name].options:
+        """A model partly in RAM went back to the GPU while nobody used it, or
+        between two requests when it gains much, if there was room
+        (``manager._restore_full``)."""
+        protect, facts = self.knobs["offload_protect"], self.job.facts[name]
+        if s.moe >= UPGRADE_SHARE * facts.layers and now - s.last < UPGRADE_IDLE:
+            if now < s.at + protect:
+                return
+            at = now
+        else:
+            at = max(s.last + UPGRADE_IDLE, s.at + protect)
+            if s.ends or at > now or at >= s.last + protect:
+                return
+        more = next((extra for tokens, extra in facts.contexts if tokens == s.ctx), 0)
+        for option in [*facts.options, *(o for moe, o in facts.layouts if not moe)]:
             need = {d: b + more // len(option) for d, b in option.items()}
             if all(b <= self.job.totals.get(d, 0) - SAFETY - sum(
                     o.vram.get(d, 0) for n, o in self.loaded.items() if n != name) for d, b in need.items()):

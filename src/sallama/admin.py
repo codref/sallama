@@ -175,6 +175,7 @@ def create_admin_app(settings: Settings, store: Store, manager: ModelManager) ->
                 "ctx_size": item.spec.ctx_size,
                 "ctx_grown": manager.ctx_want.get(name, 0) >= item.spec.ctx_size > 0,
                 "cpu_moe": item.spec.cpu_moe,  # layers whose experts are in RAM
+                "split": list(item.spec.split),  # % of each GPU, when sallama chose it
                 "offloaded": manager.offloaded_bytes(item),
                 "device": item.spec.device,
                 "gpus": on,

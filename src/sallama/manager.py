@@ -47,12 +47,12 @@ from .congestion import BREAKER_MAX_COOLDOWN, FAILURES, Breaker, CongestionLog
 from .cooldown import Parking, resident_fraction, warm
 from .engine import ImageOutOfMemory, LlamaServer, ModelSpec, ModelUnavailable, OutOfMemory
 from .gpu import gpu_status, ram_status
-from .layout import OFFLOAD_STEP, UPGRADE_SHARE, context_step, least_offload
+from .layout import OFFLOAD_STEP, UPGRADE_SHARE, Layout, cheapest, context_step, layouts
 from .learn import LEARN_DAYS, REFUSED, Advice, BusyClock, Learned
 from .reqlog import RequestLog, Served
 from .scheduler import (
-    PriorityGate, Resident, choose_victims, classify, current_request, devices_of, estimate_vram,
-    eviction_score, flag, rank,
+    PriorityGate, Resident, choose_victims, classify, current_request, devices_of, estimate_split,
+    estimate_vram, eviction_score, flag, rank, split_ratio,
 )
 from .sessions import Session, file_name
 from .stats import Stats
@@ -95,6 +95,7 @@ TUNE_DAYS = 28  # of the request log it replays
 TUNE_TIMEOUT = 1800.0
 TUNE_REST = 14  # days before settings that were undone are tried again
 UPGRADE_IDLE = 60.0  # a model partly in RAM moves back to the GPU when idle this long
+DRAIN_WAIT = 20.0  # or in steady use: how long new requests wait for the running ones to finish
 
 
 def hand_offload(args: list[str]) -> int:
@@ -287,6 +288,7 @@ class ModelManager:
         # being emptied to grow (new requests wait for the event).
         self.ctx_want: dict[str, int] = {}
         self._growing: dict[str, asyncio.Event] = {}
+        self._drain_failed: dict[str, float] = {}  # when a busy model could not be reloaded between requests
         self._reaper: asyncio.Task | None = None
         self._tasks: set[asyncio.Task] = set()
         self._pin_tried: dict[str, float] = {}
@@ -507,6 +509,13 @@ class ModelManager:
         totals = {g["index"]: g["total"] for g in gpus}
         tensors = self.tensors(model)
         layers = spec.cpu_moe or hand_offload(spec.extra_args)
+        if spec.split and tensors.layers:
+            image = self._file_size(projector) + IMAGE_BUFFER if projector else 0
+            return estimate_split(
+                meta, layers=tensors.layers, experts=tensors.experts, output=tensors.output, image=image,
+                draft=extras - image, ctx=spec.ctx_size, parallel=spec.parallel,
+                extra_args=spec.extra_args, devices=devices, split=spec.split, cpu_moe=spec.cpu_moe,
+                recurrent=tensors.recurrent)
         need = estimate_vram(
             meta, weights=max(0, self._file_size(spec.weights) - tensors.host - tensors.offloaded(layers)),
             extras=extras + (DRAFT_BUFFER if spec.draft else 0), ctx=spec.ctx_size,
@@ -1056,11 +1065,12 @@ class ModelManager:
                 first = (option, auto, choice, need)
         option, auto, choice, need = first
         if not fixed and (not choice.enough or self._in_use(choice.victims, residents, now)):
-            # Rather than unload a model in use, keep part of this one in RAM.
+            # Rather than unload a model in use, split this one another way or
+            # keep part of it in RAM.
             plan = await self._plan_offload(model, spec, gpus, free, residents, now, priority)
             if plan is not None:
                 option, victims, need = plan
-                log.info("%s goes to %s with the experts of %d layers in RAM", key, option.device, option.cpu_moe)
+                log.info("%s goes to %s", key, self._layout_text(option))
                 self._decision[key] = {"device": option.device or "", "need": need, "free": free, "other": other,
                                        "reserved": reserved, "totals": totals, "at": now}
                 for victim in victims:
@@ -1232,25 +1242,44 @@ class ModelManager:
     async def _least_offload(self, model: Model, spec: ModelSpec, gpus: list[dict],
                              free: dict[int, int], at_least: int = 0
                              ) -> tuple[ModelSpec, dict[int, int]] | None:
-        """``spec`` on one GPU with as few experts in RAM as fit in ``free``."""
+        """``spec`` in the layout that fits in ``free`` and slows requests
+        least: over both GPUs with another split, on one GPU, or with some of
+        its experts in RAM."""
         if not self.may_offload(model):
             return None
-        tensors, own = self.tensors(model), self._own_device(model)
+        best = cheapest(
+            self._layouts(model, spec, gpus, free), free,
+            lambda layout: self.estimate(model, self._laid_out(spec, layout), gpus),
+            ram_of=self.tensors(model).offloaded, ram_budget=await self._offload_ram(spec.name), at_least=at_least)
+        return (self._laid_out(spec, best[0]), best[1]) if best else None
+
+    def _layouts(self, model: Model, spec: ModelSpec, gpus: list[dict], free: dict[int, int]) -> list[Layout]:
+        """The layouts this model may have here, the best first."""
+        own = self._own_device(model)
         devices = devices_of(own, len(gpus)) if own else [g["index"] for g in gpus]
+        prefer = None
+        if len(devices) == 2:  # near the split of the settings, else in proportion to the cards
+            prefer = split_ratio(spec.extra_args, devices, {g["index"]: g["total"] for g in gpus})[devices[0]]
+        return layouts(self.tensors(model).experts, devices, {g["index"]: g.get("link") for g in gpus},
+                       free=free, prefer=prefer)
 
-        def option(d: int, n: int) -> ModelSpec:
-            return replace(spec, device=f"CUDA{d}", cpu_moe=n)
+    @staticmethod
+    def _laid_out(spec: ModelSpec, layout: Layout) -> ModelSpec:
+        return replace(spec, device=",".join(f"CUDA{d}" for d in layout.devices), cpu_moe=layout.layers,
+                       split=layout.split)
 
-        best = least_offload(
-            len(tensors.experts), devices, free, lambda d, n: self.estimate(model, option(d, n), gpus),
-            ram_of=tensors.offloaded, ram_budget=await self._offload_ram(spec.name), at_least=at_least)
-        return (option(best.device, best.layers), best.need) if best else None
+    @staticmethod
+    def _layout_text(spec: ModelSpec) -> str:
+        text = spec.device or "the GPUs"
+        if spec.split:
+            text += " split " + "/".join(map(str, spec.split))
+        return text + (f" with the experts of {spec.cpu_moe} layers in RAM" if spec.cpu_moe else "")
 
     async def _plan_offload(self, model: Model, spec: ModelSpec, gpus: list[dict], free: dict[int, int],
                             residents: list[Resident], now: float, priority: str
                             ) -> tuple[ModelSpec, list[str], dict[int, int]] | None:
-        """A layout partly in RAM that unloads no model in use: (spec, models
-        to unload that nobody used lately, need)."""
+        """A layout that unloads no model in use: (spec, models to unload
+        that nobody used lately, need)."""
         if not self.may_offload(model):
             return None
         sch = self.settings.scheduler
@@ -1293,21 +1322,26 @@ class ModelManager:
         gpus = await asyncio.to_thread(self._gpu_reader)
         free, _ = self.free_for_decision(gpus, exclude=spec.name)
         # The estimate that said it would fit was wrong: go two steps further.
-        least = min(spec.cpu_moe + 2 * OFFLOAD_STEP, len(self.tensors(model).experts)) if spec.cpu_moe else 0
-        if least <= spec.cpu_moe and spec.cpu_moe:
+        chosen = spec.cpu_moe or spec.split
+        least = min(spec.cpu_moe + 2 * OFFLOAD_STEP, len(self.tensors(model).experts)) if chosen else 0
+        if chosen and least <= spec.cpu_moe:
             return None  # all of them are in RAM already
         found = await self._least_offload(model, spec, gpus, free, at_least=least)
         return found[0] if found else None
 
     async def _restore_full(self) -> None:
-        """Move a model partly in RAM back to the GPU once there is room, while
-        nobody waits for it: one per call."""
+        """Move a model partly in RAM back to the GPU once there is room, one
+        per call: while nobody uses it, or between two requests when it is in
+        steady use and gains much (2026-12-25: gemma4:26b ran slowly for 40
+        minutes because its requests were never a minute apart)."""
         sch, now = self.settings.scheduler, time.time()
+        protect = sch.offload_protect
         for key, loaded in list(self._loaded.items()):
-            idle = now - loaded.last_used
-            if (loaded.extra_instance or loaded.inflight or loaded.waiting or loaded.spec.kind in speech.FAMILIES
-                    or now - loaded.engine.loaded_at < sch.offload_protect
-                    or not UPGRADE_IDLE <= idle < sch.offload_protect):
+            running = bool(loaded.inflight or loaded.waiting)
+            idle = 0.0 if running else now - loaded.last_used
+            if (loaded.extra_instance or loaded.spec.kind in speech.FAMILIES or key in self._growing
+                    or now - loaded.engine.loaded_at < protect or idle >= protect
+                    or now - self._drain_failed.get(key, 0.0) < protect):
                 continue
             gpus = await asyncio.to_thread(self._gpu_reader)
             squeezed = None if loaded.spec.cpu_moe else self._squeezed(
@@ -1317,21 +1351,29 @@ class ModelManager:
             free, _ = self.free_for_decision(gpus, exclude=key)
             for d, b in self.vram_of(loaded, gpus).items():
                 free[d] = free.get(d, 0) + b
+            for r in self.residents(gpus, exclude=key):  # nobody uses these: loading it again unloads them
+                if not (r.pinned or r.busy) and now - r.last_used >= protect and now - r.loaded_at >= sch.min_residency:
+                    for d, b in r.vram.items():
+                        free[d] = free.get(d, 0) + b
             base = replace(self.spec(loaded.model), ctx_size=loaded.spec.ctx_size)
             full = any(all(b <= free.get(d, 0) for d, b in self.estimate(loaded.model, o, gpus).items())
                        for o, _ in self._placements(loaded.model, base, gpus))
-            if not full and squeezed:
+            if squeezed:
+                gain = (squeezed[1] - squeezed[0]) / squeezed[1] if full else 0.0
+            else:
+                found = None if full else await self._least_offload(loaded.model, base, gpus, free)
+                left = 0 if full else found[0].cpu_moe if found else loaded.spec.cpu_moe
+                full = left == 0
+                gain = (loaded.spec.cpu_moe - left) / max(1, len(self.tensors(loaded.model).experts))
+            busy = running or idle < UPGRADE_IDLE
+            if gain <= 0 or (gain < UPGRADE_SHARE and (busy or not full)):
                 continue
-            if not full:
-                found = await self._least_offload(loaded.model, base, gpus, free)
-                gain = loaded.spec.cpu_moe - (found[0].cpu_moe if found else loaded.spec.cpu_moe)
-                if gain < UPGRADE_SHARE * len(self.tensors(loaded.model).experts):
-                    continue
-            log.info("%s: room on the GPU again; reloading it with less in RAM", key)
+            log.info("%s: room on the GPU again; reloading it with less in RAM%s", key,
+                     " between two requests" if busy else "")
             try:
-                if await self.reload(key, timeout=0):
+                if await (self._reload_between(key) if busy else self.reload(key, timeout=0)):
                     after = self._loaded.get(key)
-                    if after is not None:
+                    if after is not None and not busy:
                         after.last_used = loaded.last_used  # upkeep, not use
                     self.congestion_event(key, "restored_full", device=after.spec.device or "" if after else "",
                                           detail=f"{squeezed[0]}/{squeezed[1]} layers were on the GPU" if squeezed
@@ -1340,6 +1382,29 @@ class ModelManager:
             except TimeoutError:
                 pass  # busy again: next time
             return
+
+    async def _reload_between(self, key: str) -> bool:
+        """Reload a model in steady use: running requests finish, new ones
+        wait. If they take longer than ``DRAIN_WAIT`` the new ones go ahead,
+        and it is tried again after ``offload_protect``."""
+        if key in self._growing:
+            return False  # its context is growing: that reload finds the room too
+        event = self._growing[key] = asyncio.Event()
+        try:
+            deadline = time.monotonic() + DRAIN_WAIT
+            while not await self.unload(key, "reload"):
+                if key not in self._loaded:
+                    return False
+                if time.monotonic() > deadline:
+                    self._drain_failed[key] = time.time()
+                    log.info("%s: its requests take long; it stays as it is for now", key)
+                    return False
+                await asyncio.sleep(0.05)
+            await self.load(key)
+            return True
+        finally:
+            del self._growing[key]
+            event.set()
 
     # ── number of slots (M8) ─────────────────────────────────────────────
     def _tunable(self, model: Model) -> bool:
@@ -1495,9 +1560,9 @@ class ModelManager:
                 if not placement and self.may_offload(model):
                     layers = len(self.tensors(model).experts)
                     facts["layers"] = layers
-                    facts["layouts"] = [
-                        (n, self.estimate(model, replace(spec, device=f"CUDA{g['index']}", cpu_moe=n), gpus))
-                        for n in [*range(OFFLOAD_STEP, layers, OFFLOAD_STEP), layers] for g in gpus]
+                    facts["layouts"] = [(o.layers, self.estimate(model, self._laid_out(spec, o), gpus))
+                                        for o in self._layouts(model, spec, gpus, {})
+                                        if not o.split or o.split[0] % 10 == 0]
                 out[key] = facts
             except Exception as exc:  # no longer installed: its requests are left out
                 log.debug("tuner: %s left out: %s", key, exc)
@@ -1964,9 +2029,9 @@ class ModelManager:
                 free_now = await self._free_now()
                 smaller = await self._more_offload(model, spec) if model is not None else None
                 if smaller is not None:
-                    log.info("%s did not fit; trying with the experts of %d layers in RAM", key, smaller.cpu_moe)
+                    log.info("%s did not fit; trying %s", key, self._layout_text(smaller))
                     self.congestion_event(key, "oom_retry", free_at_failure=free_now, **self._decided(key),
-                                          detail=f"moving experts of {smaller.cpu_moe} layers to RAM")
+                                          detail=f"trying {self._layout_text(smaller)}")
                     spec = smaller
                     continue
                 victim = await self._evict_one(spec, priority)
@@ -2075,6 +2140,8 @@ class ModelManager:
         try:
             if placement is None and not _fallback:
                 alt = await self._fit_context(model, key)
+                while key in self._growing:  # being reloaded: larger, or back on the GPU
+                    await self._growing[key].wait()
             try:
                 if alt is None:
                     async with self._locks[key]:
@@ -2279,6 +2346,8 @@ class ModelManager:
                 spec = replace(spec, name=loaded.spec.name, device=loaded.spec.device)
             if loaded.auto_placed and loaded.spec.cpu_moe and self.may_offload(loaded.model):
                 spec = replace(spec, cpu_moe=loaded.spec.cpu_moe)
+            if loaded.auto_placed and self.may_offload(loaded.model):
+                spec = replace(spec, split=loaded.spec.split)
             if loaded.spec.image_cpu:  # for lack of room, not a setting
                 spec = replace(spec, image_cpu=True)
             if self.ctx_want.get(loaded.key, 0) > spec.ctx_size:

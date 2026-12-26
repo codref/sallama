@@ -27,9 +27,18 @@ def vram_by_pid() -> dict[int, int]:
     return usage
 
 
+_LANE = {1: 0.25e9, 2: 0.5e9, 3: 0.985e9, 4: 1.97e9, 5: 3.94e9, 6: 7.56e9}  # bytes/s, by PCIe generation
+
+
+def link_speed(gen: int | None, width: int | None) -> float | None:
+    """Bytes/s between RAM and a card. ``gen`` is the highest it can use here
+    (an idle card reports a lower current one), ``width`` the lanes it has."""
+    return _LANE[gen] * width if gen in _LANE and width else None
+
+
 def gpu_status() -> list[dict]:
-    """Per GPU: index, name, memory used/total (bytes), utilisation %, °C, and
-    the process ids on it.
+    """Per GPU: index, name, memory used/total (bytes), utilisation %, °C, link
+    speed to RAM (bytes/s, None if unknown) and the process ids on it.
 
     ``total`` is what programs can use: used + free. The driver keeps some of
     the card for itself (370 MiB on both here), in neither; counted as free,
@@ -39,7 +48,7 @@ def gpu_status() -> list[dict]:
     try:
         gpus = subprocess.run(
             ["nvidia-smi", "--query-gpu=index,uuid,name,memory.used,memory.free,memory.total,"
-             "utilization.gpu,temperature.gpu",
+             "utilization.gpu,temperature.gpu,pcie.link.gen.max,pcie.link.width.current",
              "--format=csv,noheader,nounits"],
             capture_output=True, text=True, timeout=5, check=True,
         ).stdout
@@ -52,9 +61,9 @@ def gpu_status() -> list[dict]:
     out, by_uuid = [], {}
     for line in gpus.splitlines():
         parts = [x.strip() for x in line.split(",")]
-        if len(parts) != 8:
+        if len(parts) not in (8, 10):
             continue
-        idx, uuid, name, used, free, total, util, temp = parts
+        idx, uuid, name, used, free, total, util, temp = parts[:8]
 
         def num(x):
             try:
@@ -67,6 +76,7 @@ def gpu_status() -> list[dict]:
             "index": int(idx), "name": name.replace("NVIDIA GeForce ", ""),
             "used": (num(used) or 0) * 1024 * 1024, "total": usable * 1024 * 1024,
             "util": num(util), "temp": num(temp), "pids": {},
+            "link": link_speed(*(num(x) for x in parts[8:])) if len(parts) == 10 else None,
         }
         out.append(gpu)
         by_uuid[uuid] = gpu

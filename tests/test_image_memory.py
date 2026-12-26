@@ -66,6 +66,19 @@ def test_memory_the_driver_keeps_is_not_free(monkeypatch):
     a, b = gpu.gpu_status()
     assert (a["used"], a["total"], a["pids"]) == (8965 * MIB, (8965 + 6977) * MIB, {7: 900 * MIB})
     assert b["total"] == 16000 * MIB  # it does not say what is free
+    assert a["link"] is None  # nor how it is connected
+
+
+def test_link_speed(monkeypatch):
+    def run(argv, **_):
+        out = ("0, GPU-a, NVIDIA Fast, 1, 2, 3, 0, 40, 5, 16\n1, GPU-b, NVIDIA Slow, 1, 2, 3, 0, 40, 4, 4\n"
+               "2, GPU-c, NVIDIA Mute, 1, 2, 3, 0, 40, [N/A], [N/A]\n") if "--query-gpu" in argv[1] else ""
+        return subprocess.CompletedProcess(argv, 0, stdout=out)
+
+    monkeypatch.setattr(gpu.shutil, "which", lambda _: "nvidia-smi")
+    monkeypatch.setattr(gpu.subprocess, "run", run)
+    fast, slow, mute = (g["link"] for g in gpu.gpu_status())
+    assert fast == 8 * slow and 7e9 < slow < 8e9 and mute is None
 
 
 # ── placing ──────────────────────────────────────────────────────────────────
