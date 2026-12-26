@@ -199,8 +199,12 @@ def add_routes(app: FastAPI, settings: Settings, store: Store, manager: ModelMan
                     stop = asyncio.Event()
                     on_gpu = seconds > 0 and where.lower() != "cpu"
                     watcher = asyncio.create_task(watch_vram(lease.engine.pid if on_gpu else None, stop))
+                    # M6: the memory this request will grow to is taken from now on,
+                    # so a model loading meanwhile does not count on it.
+                    expected = manager.work_need(name, seconds) if on_gpu else None
                     try:
-                        result = await call(lease.engine)
+                        with manager.reserve_work(lease.loaded, expected):
+                            result = await call(lease.engine)
                     finally:
                         stop.set()
                         seen = await watcher
@@ -209,11 +213,15 @@ def add_routes(app: FastAPI, settings: Settings, store: Store, manager: ModelMan
             except OutOfMemory as exc:
                 manager.stats.request(key, ok=False, error=str(exc)[:300], seconds=time.monotonic() - started)
                 last = exc
+                if not getattr(exc, "congestion_recorded", False):  # load failures are recorded at load
+                    manager.congestion_event(key, "work_oom", device=where, detail=(
+                        f"{seconds:.0f} s of audio: " if seconds else "") + str(exc)[:250])
                 if seconds > 0 and where.lower() != "cpu":
                     # It needed more than this GPU had free (at least what
-                    # PyTorch tried to allocate): learn that much.
-                    floor = max(manager.work_need(name, seconds) or 0, await free_on(where), tried_bytes(str(exc)))
-                    manager.record_work(name, seconds, floor + 1)
+                    # PyTorch tried to allocate): learn that much, and not
+                    # our own estimate, which would grow with every failure.
+                    floor = max(await free_on(where), tried_bytes(str(exc)))
+                    manager.record_work(name, seconds, floor, oom=True, device=where)
                     # Rank what is left again with what this taught (a GPU
                     # too small for it now comes after the CPU).
                     options = [o for o in await manager.speech_options(model, seconds, requested) if o not in tried]
@@ -226,9 +234,13 @@ def add_routes(app: FastAPI, settings: Settings, store: Store, manager: ModelMan
                 manager.stats.request(key, ok=False, error=str(exc)[:300], seconds=time.monotonic() - started)
                 raise
             if work is not None and secs > 0 and where.lower() != "cpu":
-                manager.record_work(name, secs, work)
+                manager.record_work(name, secs, work, device=where)
             if where.lower() == "cpu" and requested != "cpu":
                 counters["cpu_fallback"] += 1
+                if (manager.speech_device_of(model) or "").lower() != "cpu":  # not configured to: no GPU room
+                    gpus_tried = ", ".join(p or "default" for p in tried[:-1]) or "none (ranked out)"
+                    manager.congestion_event(key, "cpu_fallback", device="cpu",
+                                             detail=f"{seconds:.0f} s of audio; GPUs tried: {gpus_tried}")
             manager.stats.request(key, seconds=time.monotonic() - started)
             return result, where
         raise last or OutOfMemory(f"{name}: no device to run on")

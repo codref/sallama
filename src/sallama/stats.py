@@ -1,13 +1,15 @@
 """Recent request and load events, for the UI's counters and per-model figures.
 
 In memory only, last 15 minutes; history over days is Prometheus' job:
-``totals`` keeps running counts since start for /metrics (metrics.py).
+``totals`` keeps running counts since start for /metrics (metrics.py), and
+``sink`` passes each event on to the request log (reqlog.py).
 """
 
 from __future__ import annotations
 
 import time
 from collections import defaultdict, deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from .scheduler import current_request
@@ -91,15 +93,19 @@ class Event:
     wait_s: float = 0.0  # queued before it ran (load and slot)
     slot: int = -1  # engine slot (session affinity); -1 none
     restored: int = 0  # tokens of its parked cache restored before it ran
+    prompt_ms: float = 0.0  # reading the part of the prompt that was not cached
 
 
 @dataclass
 class Stats:
     events: deque[Event] = field(default_factory=deque)
     totals: Totals = field(default_factory=Totals)
+    sink: Callable[[Event], None] | None = None
 
     def add(self, event: Event) -> None:
         self.totals.add(event)
+        if self.sink is not None:
+            self.sink(event)
         self.events.append(event)
         cutoff = time.time() - WINDOW
         while self.events and self.events[0].at < cutoff:
@@ -107,7 +113,7 @@ class Stats:
 
     def request(self, model: str, *, ok: bool = True, seconds: float = 0.0, error: str = "",
                 prompt_tokens: int = 0, cached_tokens: int = -1, gen_tokens: int = 0, gen_ms: float = 0.0,
-                priority: str = "", client: str = "", wait_s: float = 0.0) -> None:
+                priority: str = "", client: str = "", wait_s: float = 0.0, prompt_ms: float = 0.0) -> None:
         info = current_request.get()
         slot, restored = -1, 0
         if info is not None:  # the HTTP request being served
@@ -115,7 +121,7 @@ class Stats:
             slot = info.slot if info.slot is not None else -1
             restored = info.restored
         self.add(Event(time.time(), model, "request", ok, seconds, prompt_tokens, cached_tokens,
-                       gen_tokens, gen_ms, error, priority, client, round(wait_s, 3), slot, restored))
+                       gen_tokens, gen_ms, error, priority, client, round(wait_s, 3), slot, restored, prompt_ms))
 
     def unload(self, model: str, reason: str) -> None:
         self.add(Event(time.time(), model, "unload", error=reason))

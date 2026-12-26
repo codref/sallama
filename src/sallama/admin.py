@@ -16,7 +16,7 @@ from pathlib import Path
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from . import __version__, config_edit
+from . import __version__, config_edit, modules
 from .config import SPEECH_KINDS, Settings, load_settings
 from .engine import EngineError
 from .gpu import gpu_status, ram_status, rss
@@ -97,7 +97,7 @@ def create_admin_app(settings: Settings, store: Store, manager: ModelManager) ->
         out = {k: getattr(own, k) for k in ("device", "ctx_size", "parallel", "keep_alive", "draft") if getattr(own, k) is not None}
         if own.extra_args:
             out["extra_args"] = own.extra_args
-        for k in ("pin", "priority"):
+        for k in ("pin", "priority", "offload", "ctx_max"):
             if getattr(own, k) is not None:
                 out[k] = getattr(own, k)
         return out
@@ -118,13 +118,24 @@ def create_admin_app(settings: Settings, store: Store, manager: ModelManager) ->
             "page_cache_gb": sch.page_cache_bytes / 1e9, "ram_reserve_gb": sch.ram_reserve_bytes / 1e9,
             "move_to_fit": sch.move_to_fit, "load_wait": sch.load_wait,
             "affinity": sch.affinity, "park_min_tokens": sch.park_min_tokens,
+            "congestion_log_days": sch.congestion_log_days, "request_log_days": sch.request_log_days,
+            "self_tune": sch.self_tune, "slots_max": sch.slots_max,
+            "safety_adaptive": sch.safety_adaptive,
+            "safety_max_gb": sch.safety_max_bytes / 1e9,
+            "on_congestion": ",".join(sch.on_congestion), "substitute_after": sch.substitute_after,
+            "breaker_threshold": sch.breaker_threshold, "breaker_window": sch.breaker_window,
+            "breaker_cooldown": sch.breaker_cooldown, "substitute_report": sch.substitute_report,
+            "cpu_kinds": ",".join(sch.cpu_kinds), "cpu_max_gb": sch.cpu_max_bytes / 1e9,
+            "auto_demote": sch.auto_demote, "auto_demote_threshold": sch.auto_demote_threshold,
+            "offload": sch.offload, "offload_max_ram_gb": sch.offload_max_ram_bytes / 1e9,
+            "offload_protect": sch.offload_protect, "ctx_max": sch.ctx_max,
             "default_priority": settings.default_priority,
         }
 
     def after_settings_change() -> list[str]:
         """Apply what takes effect at once to loaded models (keep_alive, pins)."""
         for item in manager.running():
-            item.keep_alive = manager.default_keep_alive(item.model)
+            item.keep_alive = manager.default_keep_alive(item.model, item.extra_instance)
         for m in store.list():
             name = m.name.display
             if manager.pinned(m) and name not in manager._loaded and name not in manager.loading:
@@ -162,6 +173,9 @@ def create_admin_app(settings: Settings, store: Store, manager: ModelManager) ->
                 "inflight": item.inflight,
                 "slots": item.spec.parallel,
                 "ctx_size": item.spec.ctx_size,
+                "ctx_grown": manager.ctx_want.get(name, 0) >= item.spec.ctx_size > 0,
+                "cpu_moe": item.spec.cpu_moe,  # layers whose experts are in RAM
+                "offloaded": manager.offloaded_bytes(item),
                 "device": item.spec.device,
                 "gpus": on,
                 "vram": sum(g["pids"].get(pid, 0) for g in gpus) if pid else 0,
@@ -221,7 +235,10 @@ def create_admin_app(settings: Settings, store: Store, manager: ModelManager) ->
             try:
                 kind = manager.kind(m)
                 eff = settings.model_settings(name, kind)
-                eff.device = manager.spec(m).device
+                spec = manager.spec(m)
+                eff.device = spec.device
+                if modules.is_module(m):  # it has defaults of its own
+                    eff.ctx_size, eff.parallel, eff.extra_args = spec.ctx_size, spec.parallel, spec.extra_args
             except Exception as exc:  # unreadable weights: still list it
                 out.append({"name": name, "size": m.size, "kind": "?", "error": str(exc)})
                 continue
@@ -242,6 +259,8 @@ def create_admin_app(settings: Settings, store: Store, manager: ModelManager) ->
                     "device": eff.device, "ctx_size": eff.ctx_size, "parallel": eff.parallel,
                     "keep_alive": -1 if eff.pin else eff.keep_alive, "extra_args": eff.extra_args,
                     "pin": bool(eff.pin), "priority": eff.priority or settings.default_priority,
+                    "offload": eff.offload or settings.scheduler.offload,
+                    "ctx_max": eff.ctx_max or settings.scheduler.ctx_max,
                 },
                 "overrides": overrides(name),
             })
@@ -270,6 +289,98 @@ def create_admin_app(settings: Settings, store: Store, manager: ModelManager) ->
             "knobs": knobs(),
         }
 
+    @app.get("/admin/congestion")
+    async def congestion(since: float = 24 * 3600, model: str | None = None, recent: int = 50):
+        """Memory congestion over the last ``since`` seconds: counts per model,
+        recent events, estimate error and recommendations (M6)."""
+        start = time.time() - max(1.0, since)
+        data = await asyncio.to_thread(manager.congestion.summary, start, model, max(1, min(recent, 1000)))
+        gpus = await asyncio.to_thread(manager._gpu_reader)
+        data["recommendations"] = [*manager.demote_suggestions(), *data["recommendations"]]
+        return {**data, "window": since,
+                "safety": {g["index"]: manager.safety(g["index"]) for g in gpus},
+                "breakers": [b.as_dict(time.time()) for b in manager.breakers.values()],
+                "ladder_steps": ["refuse", *sorted(manager.fallbacks)],
+                "reserved": manager.outstanding_work(gpus),
+                "totals_since_start": [
+            {"model": m, "reason": r, "count": n} for (m, r), n in sorted(manager.congestion.totals.items())]}
+
+    @app.get("/admin/history")
+    async def history(since: float = 24 * 3600, model: str | None = None):
+        """The request log over the last ``since`` seconds, per model (M8)."""
+        start = time.time() - max(1.0, since)
+        return {**await asyncio.to_thread(manager.reqlog.summary, start, model), "window": since,
+                "path": str(manager.reqlog.path), "keep_days": settings.scheduler.request_log_days,
+                "self_tune": settings.scheduler.self_tune, "learned": manager.learned.summary(),
+                "advice": manager.slot_advice(), "tuner": manager.tuner_report,
+                "knob_changes": await asyncio.to_thread(manager.reqlog.knob_changes, start),
+                "changes": await asyncio.to_thread(manager.reqlog.changes, start)}
+
+    @app.post("/admin/tune")
+    async def tune():
+        """Run the nightly tuner now (tuner.py); its changes follow ``self_tune``."""
+        return await manager.tune()
+
+    @app.get("/admin/watch")
+    async def watch():
+        """Better models than ours, as of the last daily check (M9)."""
+        return {**manager.watch.report(), "samples_kept": len(await asyncio.to_thread(manager.samples.read))}
+
+    @app.post("/admin/watch/run")
+    async def watch_run():
+        """Check now: about half a minute."""
+        return await manager.watch.run()
+
+    @app.post("/admin/watch/dismiss")
+    async def watch_dismiss(request: Request):
+        """{"what": number, candidate or our model} hides it until its
+        next version; {"restore": true} shows all again."""
+        data = await body(request)
+        if data.get("restore"):
+            return {"restored": manager.watch.restore()}
+        return {"dismissed": manager.watch.dismiss(str(data.get("what") or ""))}
+
+    @app.post("/admin/watch/set")
+    async def watch_set(request: Request):
+        """{"key": "enabled" | "samples", "value": ...}, saved to the config.
+        Turning samples off deletes the ones kept."""
+        data = await body(request)
+        key = str(data.get("key", ""))
+        stored = config_edit.set_watch_option(settings.config_path, key, data.get("value"))
+        settings.apply(load_settings(settings.config_path))
+        gone = await asyncio.to_thread(manager.samples.clear) if key == "samples" and stored == 0 else 0
+        return {"key": key, "value": stored, "deleted": gone}
+
+    @app.post("/admin/watch/trial")
+    async def watch_trial(request: Request):
+        """{"model": candidate, "against": ours}: pull it and ask both the same
+        questions. Streams progress like a pull; the last line has the result."""
+        data = await body(request)
+        candidate, against = manager.watch.pair(str(data.get("model") or ""), data.get("against"))
+
+        async def events():
+            try:
+                async for event in manager.trial.run(candidate, against):
+                    if "result" in event:
+                        manager.watch.add_trial(event["result"])
+                    yield json.dumps(event) + "\n"
+            except Exception as exc:
+                yield json.dumps({"error": str(exc) or type(exc).__name__}) + "\n"
+
+        return StreamingResponse(events(), media_type="application/x-ndjson")
+
+    @app.post("/admin/congestion/apply")
+    async def congestion_apply(request: Request):
+        """Apply a demote recommendation: {"model": name} moves it to the CPU
+        (device cpu and pin written to the config)."""
+        return await manager.demote(model_name(await body(request)), by="admin")
+
+    @app.post("/admin/congestion/reset")
+    async def congestion_reset(request: Request):
+        """Close circuit breakers: {"model": name} for one, {} for all."""
+        data = await body(request)
+        return {"closed": manager.reset_breaker(data.get("model") or None)}
+
     @app.get("/admin/logs")
     async def logs(model: str | None = None, lines: int = 200):
         lines = max(1, min(lines, 5000))
@@ -289,7 +400,7 @@ def create_admin_app(settings: Settings, store: Store, manager: ModelManager) ->
     @app.post("/admin/load")
     async def load(request: Request):
         name = model_name(await body(request))
-        item = await manager.load(name)
+        item = await manager.load(name, force=True)  # an operator's load: past an open breaker
         return {"model": name, "load_seconds": round(item.engine.load_seconds, 1)}
 
     @app.post("/admin/unload")

@@ -34,7 +34,7 @@ from datetime import datetime
 from sallama.config import load_settings, parse_keep_alive
 from sallama.manager import ModelManager
 from sallama.scheduler import Resident, choose_victims, devices_of
-from sallama.store import Store
+from sallama.store import MT_MODEL, Store
 
 GIN = re.compile(r"^(\S+) .*\[GIN\] (\S+ - \S+) \| (\d+) \| +([\d.]+)(µs|ms|s|m) \| +(\S+) \| (\w+) +\"([^\"]+)\"")
 LOAD = re.compile(r"^(\S+) \S+ ollama\[(\d+)\]: .*msg=\"starting llama-server\" cmd=\"\S+ --model \S+/blobs/(sha256-[0-9a-f]+)")
@@ -62,6 +62,8 @@ def build_trace(lines: list[str], store: Store, manager: ModelManager) -> dict:
     by_digest = {}
     kinds = {}
     for m in store.list():
+        if m.layer(MT_MODEL) is None:
+            continue  # speech: no weights of its own, and never Ollama's
         by_digest[store.weights_path(m).name.replace("sha256:", "sha256-")] = m.name.display
         try:
             meta = manager.metadata(m)

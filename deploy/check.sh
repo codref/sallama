@@ -46,8 +46,25 @@ dev=$(curl -s --max-time 180 -D - -o /dev/null "$URL/v1/audio/transcriptions" -F
 [[ "$dev" == "cpu" ]] && pass "X-Sallama-Device: cpu runs on the CPU" || fail "forced CPU ran on: ${dev:-no reply}"
 rm -rf "$tmp"
 
-m=$(curl -s --max-time 10 "$URL/metrics" | grep -c '^sallama_')
+metrics=$(curl -s --max-time 10 "$URL/metrics")
+m=$(grep -c '^sallama_' <<<"$metrics")
 [[ "${m:-0}" -gt 0 ]] && pass "/metrics: $m samples" || fail "/metrics: nothing"
+
+# M6: congestion is exported, and a model on the CPU holds no GPU memory
+# (no CUDA context: CUDA_VISIBLE_DEVICES="" and --device none).
+grep -q '^# TYPE sallama_congestion_total' <<<"$metrics" && pass "congestion metrics exported" \
+  || fail "no sallama_congestion_total (M6 not deployed?)"
+cpu_vram=$(python3 -c '
+import re, sys
+text = sys.stdin.read()
+cpu = set(re.findall(r"^sallama_model_loaded\{model=\"([^\"]+)\",kind=\"[^\"]*\",device=\"cpu\"\}", text, re.M))
+held = {m for m, b in re.findall(r"^sallama_model_vram_bytes\{model=\"([^\"]+)\",gpu=\"\d+\"\} (\d+)", text, re.M)
+        if m in cpu and int(b) > 0}
+print(len(cpu), " ".join(sorted(held)))' <<<"$metrics" 2>/dev/null)
+read -r ncpu held <<<"${cpu_vram:-0}"
+if [[ -n "${held:-}" ]]; then fail "on the CPU but holding GPU memory: $held"
+elif [[ "${ncpu:-0}" -gt 0 ]]; then pass "$ncpu model(s) on the CPU hold no GPU memory"
+else pass "no model on the CPU right now (nothing to check)"; fi
 
 echo "$ok ok, $bad failed"
 [[ $bad -eq 0 ]]

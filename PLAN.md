@@ -922,9 +922,714 @@ chunks, XTTS and command ASR. Built, not deployed.**
   the present). Ollama-registry `pull`, `list`, `ps`, `rm` are already done
   (M1).
 
+**M6 — Memory congestion (planned 2026-12-19, revised after review)**
+
+Problem: a model arrives that does not fit. `_make_room` estimates and
+evicts; `_start` then retries on `OutOfMemory`, evicting one more model each
+time and waiting up to `load_wait` (60 s), then fails with a generic 500.
+Nothing records how often this happens or why. Candidate causes, not yet
+told apart (phase 1 does that before any tuning):
+- a wrong estimate (the fixed `SAFETY` margin is 256 MB per GPU);
+- speech working memory growing after load, during a request: `_make_room`
+  reads `used` once and reserves nothing for it;
+- another process taking VRAM;
+- two models that cannot both fit evicting each other (thrash).
+
+Two ways it hides today:
+- llama-server runs with `--fit` and no `--n-gpu-layers`: short of memory it
+  moves layers to RAM and loads anyway, slow, with no `OutOfMemory`.
+- `device: cpu` passes `--device cpu` and leaves `CUDA_VISIBLE_DEVICES`
+  unset, so the engine likely still opens a CUDA context (~350 MB) on every
+  GPU, which `_make_room` (early return for CPU) does not count.
+
+Design (decided with the owner):
+- **Congestion events.** One log for LLM and speech (`audio.run` emits into
+  it too). Reasons:
+  - `oom_failed`: load failed after all retries;
+  - `load_wait_timeout`: gave up waiting for busy models;
+  - `partial_offload`: loaded, but layers went to RAM (from the load log
+    "offloaded N/M layers", or measured VRAM well below the estimate);
+  - `thrash`: a model reloaded within `cooldown` of being evicted for the
+    same partner (A↔B ping-pong);
+  - `evicted_for`: informational only, never counted by the breaker;
+  - `substituted`, `refused`, `demoted_cpu`: actions taken.
+
+  Each event records model, client, priority, need and free bytes per GPU
+  *at decision time* (in `_make_room`, not only after the failure),
+  victims, blocked models, and who else held VRAM (`gpu.vram_by_pid`, best
+  effort). Every load also records **estimate vs measured** (`_measure`):
+  the cheapest way to tell a wrong estimate from an outside process.
+  Stored as JSONL in the data dir with rotation (size cap plus retention
+  days). Prometheus `sallama_congestion_total{model,reason,action}` and
+  `sallama_estimate_error_bytes`. The existing speech counters
+  (`oom_retry`, `cpu_fallback` in `audio.py`, exported by `metrics.py`) are
+  folded in or kept with distinct names: no clash. `/admin/congestion`
+  returns per-model counts, recent events, estimate error and
+  recommendations ("X hit OOM 14 times, 9 from client Y"; "A and B
+  ping-pong on GPU0: pin one, or move one with `device`").
+- **Reserve speech working memory.** When computing free memory, subtract
+  the expected working memory (`work_need`) of busy speech residents still
+  running, not only what they use at the instant of the reading.
+- **Adaptive safety margin.** `SAFETY` grows per GPU from the observed
+  estimate error (e.g. p90 of measured minus estimated), within bounds, and
+  shrinks back as estimates hold. It is the cheapest congestion avoidance.
+- **Decide early, not after `load_wait`.** The ladder is entered in
+  `_make_room` when `choice.enough` is false. If what is in the way is pinned,
+  or busy and not freeing soon, step down at once; otherwise wait at most
+  `substitute_after` (seconds, short) before stepping down. `load_wait`
+  stays the ceiling for the last step only.
+- **Degradation ladder** `on_congestion`, default `[substitute, cpu,
+  refuse]`, used only when the model cannot be loaded (never instead of
+  normal eviction).
+  - *Substitute*: route to an already loaded compatible model. **Opt-in
+    by default**: a per-model `substitutes: [...]` list, or `auto` per
+    model (same kind and architecture family, loaded size not above the
+    requested one). Every candidate, listed or auto, must also have a
+    context window large enough for the prompt (else `InputTooLong`) and
+    the needed capabilities (vision projector if the request has images,
+    tools if it has tools). Embeddings are never substituted, even when
+    listed, unless the output dimensions match. The substituted turn does
+    not claim a slot or park a cache under the original model's session.
+    Response keeps the requested name in `model` by default (strict clients)
+    and names the real one in `X-Sallama-Routed-From`; setting
+    `substitute_report: header | model` changes that. Clients opt out with
+    `X-Sallama-No-Substitute`.
+  - *CPU*: run on CPU where the model allows it. A CPU engine gets
+    `CUDA_VISIBLE_DEVICES=""` and `--device none`, so it opens no CUDA
+    context; phase 4 verifies zero VRAM on every GPU, not only that it
+    starts.
+  - *Refuse*: the breaker below.
+- **Circuit breaker per instance** (model and placement, as `instance_key`).
+  Counts only `oom_failed` and `load_wait_timeout` (not evictions, not
+  thrash): `breaker_threshold` within `breaker_window` opens it. While open,
+  no VRAM is touched and requests get 503, `Retry-After` and error code
+  `model_unavailable` with the reason. Lower classes are refused first: an
+  open breaker still lets a `speech`/`interactive` request through as a
+  probe unless it opened on one of those. The cool-down grows exponentially
+  and always exceeds the OpenAI SDK's retry backoff, so automatic client
+  retries do not keep it open. Half-open: the first real request after the
+  cool-down is the probe, with a short `load_wait`; success closes it.
+- **Auto-pin to CPU.** `auto_demote: off | suggest | apply`, **default
+  `suggest`**, after `auto_demote_threshold` events. Only for models
+  allowed by `auto_demote_kinds` (default `[embedding]`) and under
+  `auto_demote_max_bytes`; a large chat model on CPU is not a remedy and is
+  never suggested. `suggest` shows it in the UI and the recommendations;
+  `apply` writes `device: cpu` and `pin: true` through `config_edit` and
+  hot-reloads.
+- **Knobs** (all through `/admin/scheduler/set` and `/admin/congestion`):
+  scheduler keys `on_congestion`, `substitute_after`, `substitute_report`,
+  `breaker_threshold`, `breaker_window`, `breaker_cooldown`, `auto_demote`,
+  `auto_demote_threshold`, `auto_demote_kinds`, `auto_demote_max_bytes`,
+  `safety_adaptive`, `congestion_log_days`; per-model `substitutes`,
+  `on_congestion`, `device`. TUI Scheduler screen gets a Congestion section
+  (breaker state, counts, estimate error, recommendations with apply); CLI
+  `sallama congestion`.
+- **Tests.** `FakeGpuHost` in `tests/helpers.py`: a VRAM ledger per GPU with
+  a capacity, an injectable external consumer, speech working memory that
+  grows during a request, `--fit` behaviour (load succeeds with layers moved
+  to RAM when short), readings that can be stale, and CPU placement that
+  always fits and uses no VRAM. It plugs into `ModelManager` through
+  `engine_factory` and `_gpu_reader`. Scenarios:
+  - an LLM load while a long transcription grows: the reservation prevents
+    OOM, or the event names speech growth as the cause;
+  - concurrent big models: early substitution, no 60 s wait;
+  - substitute rejected for a short context window or missing vision;
+  - embeddings never substituted;
+  - normal evictions do not trip the breaker; repeated `oom_failed` does,
+    and the half-open probe recovers it;
+  - the A↔B ping-pong produces `thrash` and a recommendation;
+  - partial offload is recorded;
+  - ladder falls through to CPU (zero VRAM), then refuse;
+  - auto-demote suggested for the embedder, never for a large chat model;
+  - an outside VRAM grab mid-load is recorded with the right cause;
+  - the adaptive margin grows after underestimates.
+
+Phases:
+1. `FakeGpuHost`, a test reproducing the race, the congestion log
+   (LLM and speech), estimate-vs-measured, `partial_offload` and `thrash`
+   detection, metrics, `/admin/congestion`.
+2. Speech working-memory reservation and adaptive `SAFETY`.
+3. Early ladder entry, breaker with 503 refusal, scheduler knobs.
+4. Substitution routing with compatibility checks and headers.
+5. CPU step (no CUDA context), auto-demote suggest/apply.
+6. TUI section and CLI command.
+
+Exit:
+- In the simulator, no request fails with a bare 500 for lack of memory:
+  each ends served, substituted, on CPU, or refused with a clear 503, and
+  none waits `load_wait` when an earlier step was available.
+- On the box: a replay of the real request log (`bench/replay.py`) shows
+  every congestion event in metrics and `/admin/congestion` with a cause,
+  and `deploy/check.sh` checks that a CPU-pinned model holds no VRAM.
+
+**M6 progress (2026-12-19): phase 1 built, not deployed.**
+- `congestion.py`: events in memory and in `home/congestion/congestion-
+  YYYYMMDD.jsonl` (kept `congestion_log_days`, default 14, a new scheduler
+  knob; 50 MB a day at most). Two reasons beyond the plan: `no_room` (by
+  estimate it does not fit even after the allowed evictions, tried anyway:
+  the point where phase 3 will decide early) and `oom_retry` (the engine ran
+  out of memory although the estimate said it fits: the race itself). Each
+  load-time event carries need/free/other per GPU at decision time and free
+  per GPU when the engine failed; their difference shows memory taken
+  mid-load or a stale reading.
+- Manager: `_make_room` keeps the decision per instance; evictions go
+  through `_evict_for` (records `evicted_for`, and `thrash` when A comes back
+  and evicts the B it was unloaded for, within `cooldown`); `_start`
+  records `oom_retry`, `oom_failed`, `load_wait_timeout`; a load whose log
+  says "offloaded N/M layers" with N < M is `partial_offload` unless the
+  weights are larger than its cards; `_measure` records estimate vs measured.
+- Speech: `work_oom` for an out-of-memory during the work (load failures are
+  already recorded at load), `cpu_fallback` when it ran on the CPU without
+  being configured to. The existing `speech_placement_total` metric is kept
+  as is (dashboard); congestion is a separate family, so no clash.
+- `/metrics`: `sallama_congestion_total{model,reason}`,
+  `sallama_estimate_error_bytes{model,gpu}`, `sallama_congestion_dropped_total`.
+  `/admin/congestion?since=&model=` returns per-model counts, failures,
+  clients, partners, estimate error, recent events, recommendations.
+- Tests: `FakeGpuHost` / `FakeGpuEngine` in `tests/helpers.py` (ledger per
+  GPU, external memory, `before_alloc` hook, `fit` mode, `grow`, frozen
+  readings); `tests/test_congestion.py` covers memory taken mid-load, a
+  stale reading, a pinned model in the way, a busy one until timeout,
+  thrash and its cool-down, partial offload (and not for an oversized
+  model), the log parse, estimate error, the day files, recommendations,
+  admin and metrics. 170 tests pass.
+- Not yet: the race has not been seen on the box with this logging; next is
+  running it there and reading `/admin/congestion` before phase 2.
+
+**M6 progress (2026-12-19): phase 2 built, not deployed.**
+- Speech working memory: `audio.run` reserves `work_need(model, seconds)`
+  on the worker's GPU for as long as the request runs
+  (`manager.reserve_work`). `outstanding_work` counts what is reserved but
+  not yet visible in nvidia-smi: reserved minus how far the worker grew
+  above its idle size (`base_vram`, measured a second after load; unknown
+  means the whole reservation counts). `_make_room` and `speech_options`
+  take free memory from `free_for_decision`, which subtracts it, so a model
+  loading during a long transcription goes elsewhere or makes room instead
+  of taking the memory the transcription is about to use. The decision and
+  its events carry `reserved`. Nothing is reserved before the first
+  measurement of a model's work (`work_need` is None).
+- Adaptive margin: `manager.safety(gpu)` is the 90th percentile of how much
+  the last 20 estimates on that GPU (within 24 h) were low, between 256 MB
+  and `safety_max_gb` (default 2). Estimates that were high count as 0;
+  models whose weights are larger than their cards (spill by design) are
+  left out. Accurate loads push old errors out, so it falls back. The
+  congestion log reloads the last day from disk at start, so the margin
+  survives a restart. Knobs `safety_adaptive` (default on), `safety_max_gb`.
+  The spill check of `estimate` itself keeps the fixed 256 MB.
+- `/metrics`: `sallama_safety_margin_bytes{gpu}`,
+  `sallama_speech_work_reserved_bytes{gpu}`; `/admin/congestion` adds
+  `safety` and `reserved` per GPU.
+- Tests: a reservation moves a 10 GB load to the other GPU and the
+  transcription then reaches its peak (without it, the load takes the GPU
+  and the work runs out of memory); outstanding work shrinks as the worker
+  grows; the margin follows errors, caps, falls back, ignores spills and
+  over-estimates, survives a restart, makes a load evict by estimate instead
+  of failing in the engine; knobs and metrics; a real speech request holds
+  its reservation while it runs and releases it. 178 tests pass.
+- Caveat: the reservation starts once the request holds its slot, so a load
+  decided in the instant between the worker's placement and its first call
+  does not see it.
+
+**M6 progress (2026-12-19): phase 3 built, not deployed.**
+- Circuit breaker per instance (`manager.breakers`, `congestion.Breaker`):
+  `breaker_threshold` (3) failed loads (`oom_failed`, `load_wait_timeout`)
+  within `breaker_window` (10 min) open it for `breaker_cooldown` (60 s),
+  doubling on each reopen up to an hour; 0 turns it off. While open, a
+  request that needs the model loaded gets `ModelUnavailable` (503) at once,
+  with no memory touched and no failure counted (event `refused`); a loaded
+  model is never refused. A request of a higher class than every failure
+  that opened it goes through as a probe. After the cool-down the first
+  request is a half-open probe with a short wait (10 s, at most
+  `load_wait`); others are refused meanwhile; success closes it, failure
+  reopens it for twice as long. Transitions are `breaker` events. An
+  operator's `/admin/load` closes it first; `POST /admin/congestion/reset`
+  closes one or all.
+- HTTP: any `OutOfMemory` is now 503, not 500. `ModelUnavailable` adds
+  `Retry-After` (the breaker's remaining cool-down, else up to 30 s) and code
+  `model_unavailable` (Ollama: top-level `code`; OpenAI: `error.code`, type
+  `server_error`). The OpenAI SDK honours `Retry-After`; its retries are
+  refused without counting, so they cannot keep the breaker open. A failed
+  load through `manager.use` also ends as `ModelUnavailable`; speech still
+  moves on to its next placement (it is an `OutOfMemory`).
+- Ladder: `on_congestion` (scheduler, default `substitute,cpu,refuse`, and
+  per model) is parsed and validated; "refuse" is always last. Steps are
+  pluggable (`manager.fallbacks`), none registered yet, so behaviour stays
+  as before until phases 4 and 5 add `substitute` and `cpu`. With steps
+  available, `use()` gives up early (`NoRoom`, internal): at once in
+  `_make_room` when it does not fit and nothing in the way can free up
+  (pinned, or nothing left to unload), before unloading anything; or after
+  `substitute_after` (5 s) waiting for busy models, instead of `load_wait`.
+  If no step applies it tries the load in full and refuses on failure; a
+  load that already failed is not tried twice. A request served by a step
+  claims no slot of its conversation there; `lease.routed_from` names the
+  model asked for (headers come with phase 4).
+- Knobs: `on_congestion`, `substitute_after`, `breaker_threshold`,
+  `breaker_window`, `breaker_cooldown`; per model `on_congestion`.
+  `/admin/congestion` adds `breakers` and `ladder_steps`; `/metrics`
+  `sallama_breaker_state{model,state}`; a recommendation for refusals.
+- Tests: opens after 3 failures and refuses without touching memory; off at
+  0; a higher class probes and reopens it twice as long; half-open refuses
+  during a probe, reopens on failure, closes on success; evictions and
+  thrash never trip it; operator load and reset close it; with a step
+  registered, a pinned model in the way steps down without a load attempt,
+  a busy one after `substitute_after` (not `load_wait`); no step applying
+  means a full try then 503; one attempt only after a failure; a model's
+  own `refuse` ladder skips steps; 503 bodies and `Retry-After` on both
+  APIs; knobs. 191 tests pass.
+
+**M6 progress (2026-12-19): phase 4 built, not deployed.**
+- Per-model `substitutes` (opt-in; config, `/admin/set`, `off` clears):
+  a list of models in order, or `auto` (loaded models of the same kind and
+  architecture, no larger by file size, largest first). Only models already
+  loaded are candidates: substitution never loads anything. The step counts
+  as available only for models with `substitutes` set, so every other model
+  keeps the full `load_wait` and no early step-down.
+- Checks per request (`RequestInfo.needs`, set by the API from the body
+  before `use()`): the candidate's slot window must hold the prompt
+  (estimated at 3 characters a token, plus the reply limit), a projector
+  when the request has images, "tools" in its chat template when it has
+  tools. Embeddings: never with `auto`; a listed one only with the same
+  output size (`embedding_length`). Speech: never (its own placement
+  ladder). `X-Sallama-No-Substitute: 1` opts a request out.
+- Responses: `X-Sallama-Routed-From` (asked for) and `X-Sallama-Served-By`
+  (answered) on chat, generate, OpenAI chat/completions, embeddings and the
+  `/v1/*` passthrough. The body's `model` stays the requested name unless
+  `substitute_report: model`. Limitation: a streamed OpenAI passthrough
+  forwards the engine's bytes unchanged, so its `model` field is whatever
+  the serving engine writes; the headers are still right.
+- The substituted request runs in the serving model without a session, so
+  it claims no slot of the conversation there and leaves its cache alone;
+  the event `substituted` names the partner and the reason (`no_room`,
+  `load_wait`, `oom_failed`).
+- Tests (`subbox`: a pinned model keeps the requested one out, candidates on
+  the other GPU): auto picks the largest same-architecture model not larger
+  than the request, without a load attempt; listed order; window, tools and
+  vision checks; opt-in (no early step-down without `substitutes`), client
+  opt-out, a model's own `refuse` ladder; unloaded listed models skipped;
+  embeddings only listed and same size; HTTP headers and `model` field both
+  ways, embeddings headers; knobs. 199 tests pass.
+
+**M6 progress (2026-12-19): phase 5 built, not deployed.**
+- CPU engines: `device_env("cpu")` sets `CUDA_VISIBLE_DEVICES=""` and passes
+  `--device none`, so a llama-server on the CPU opens no CUDA context (it
+  used to pass `--device cpu` with every GPU visible). `devices_of("cpu")`
+  is now `[]` and `estimate` returns `{}` for any CPU spec, so a CPU model
+  never counts as GPU memory in eviction or waiting; `partial_offload` is
+  not reported for it. `device: cpu` is now accepted by `/admin/set`.
+- Ladder step `cpu`: when the model may run on the CPU (`cpu_allowed`: its
+  own `cpu_fallback`, else its kind in `cpu_kinds`, default `embedding`, and
+  weights at most `cpu_max_gb`, default 2) and there is RAM for it (1.5×
+  its weights available), the request runs on a `name@cpu` instance, as
+  speech does; event `cpu_fallback`, headers `X-Sallama-Served-By:
+  name@cpu`. Order against `substitute` follows `on_congestion`. Speech is
+  left to its own CPU fallback. Deviation from the plan's names: the
+  allowance knobs are `cpu_kinds` / `cpu_max_gb` (one rule for the CPU step
+  and for auto-demote), not `auto_demote_kinds` / `auto_demote_max_bytes`.
+- Auto-demote: congestion of a model in the last day (`no_room`,
+  `oom_retry`, `oom_failed`, `load_wait_timeout`, `thrash`,
+  `partial_offload`, `cpu_fallback`, `substituted`; any instance) reaching
+  `auto_demote_threshold` (5), for a model allowed on the CPU and not
+  already there: `suggest` (default) adds a `demote` recommendation to
+  `/admin/congestion` (with the endpoint to apply it) and logs once;
+  `apply` does it; `off` neither. Applying (`POST /admin/congestion/apply`
+  or automatically) writes `device: cpu` and `pin: true` to the config,
+  reloads settings, unloads its GPU instance and any ladder CPU instance
+  once idle, closes its breaker and loads it as a pin; event `demoted_cpu`.
+- Knobs: `cpu_kinds`, `cpu_max_gb`, `auto_demote`, `auto_demote_threshold`;
+  per model `cpu_fallback`. `on_congestion` set in memory without "refuse"
+  is normalised (refuse appended).
+- `deploy/check.sh`: congestion metrics exported, and every model loaded
+  with device cpu holds no GPU memory (from `/metrics`).
+- Tests: CUDA hidden and `--device none` for CPU; no GPU estimate for a CPU
+  spec; the step serves on `name@cpu` with no GPU memory taken and no GPU
+  load attempt; refused for a chat model by default, over the size cap, or
+  short of RAM; ladder order both ways; over HTTP; demote suggested after
+  enough events, not for a model not allowed, not for evictions, not when
+  off, and changes nothing; applied by admin (config written, GPU instance
+  unloaded, reloaded on the CPU as a pin, zero GPU memory) and
+  automatically; knobs. 209 tests pass.
+
+**M6 progress (2026-12-19): phase 6 built; M6 complete, not deployed.**
+- CLI `sallama congestion [show|reset|apply] [MODEL] [--since 24h]
+  [--events 10]`: safety margin and reserved speech work per GPU, open
+  breakers, counts per model (only the columns with events), estimate
+  error, top clients, recommendations (with the command that applies a
+  demote), recent events. `reset` closes breakers, `apply` moves a model to
+  the CPU. `sallama set` takes `substitutes`, `cpu_fallback`,
+  `on_congestion`; `sallama scheduler` lists and explains the new keys.
+- TUI: a CONGESTION tab (key 6): header with margins, reserved work and
+  breakers; a table per model (breaker state, failures, OOM retries, no
+  room, thrash, offload, work OOM, substituted, CPU, refused, estimate
+  error, clients); recommendations (`A` applies a demote, after a
+  confirmation); recent events. `b` closes the selected model's breaker.
+  The Config tab lists the 13 congestion knobs with what each means, and
+  `e` edits them as before.
+- README: what happens when a model does not fit, the new commands and
+  config keys.
+- Tests: the CLI against the admin API (columns, breakers, hints, reset,
+  apply, window and model filter); the TUI tab headless (tables fill,
+  breaker closed and demote applied by keys, knobs listed). 211 tests pass.
+  A test fix worth knowing: a pilot click's trailing events can answer the
+  next dialog if it opens at once; the test lets them drain first.
+- Exit check against the plan: in the simulator, a model that does not fit
+  ends served, substituted, on the CPU, or refused with a clear 503 (no
+  bare 500), and with a step available it no longer waits `load_wait`;
+  every congestion event is in metrics and `/admin/congestion`. Still to do
+  on the box: deploy, replay the request log (`bench/replay.py`), run
+  `deploy/check.sh`, and confirm llama-server starts with `--device none`
+  and no CUDA context.
+
+**M7 — Memory layouts, growing contexts, engine modules (2026-12-24): deployed 2026-12-24.**
+
+Why: bonsai-2:27b and gemma4:26b had unloaded each other 31 times (15
+`thrash`, 18 `oom_retry`), and 32k of context is often too little.
+
+- **Measured first** (`bench/layouts.py`, `bench/results/m7_layouts.jsonl`,
+  GPU1). gemma4:26b with the experts of 15 layers in RAM: 10.8 GB and 52
+  tok/s; of all 30: 4.2 GB and 38 (45 with its draft model). `--ubatch-size
+  2048` makes it read prompts 2.4 times faster in that layout (653 -> 1567
+  tok/s). `--moe-cache-mib` is slower: not used. A slot saved at 32k restores
+  at 64k, with other experts in RAM (7914 of 7919 tokens).
+- **Estimates** (`gguf.read_tensors`): bytes of experts per layer, layers
+  without a KV cache (qwen35, qwen4exp), embeddings that stay in RAM.
+- **Planner** (`layout.py`, `manager._make_room`): fully on a GPU, unloading
+  nothing or only what nobody used for `offload_protect`; else the fewest
+  experts in RAM (steps of 3 layers) that keep models in use loaded; else a
+  loaded model that can shrink gives way and comes back smaller, even if
+  just loaded; else M6. Out of memory on load: more experts to RAM before
+  anything is unloaded. Back to the GPU after `offload_protect`, when idle
+  for a minute. Not a step of `on_congestion`: it runs before the ladder;
+  `offload: off` turns it off.
+- **Contexts** (`manager._fit_context`): the prompt is estimated, counted by
+  the engine when that decides, and the engine's own "too long" error is
+  retried once with its exact count. Sizes double up to `ctx_max`. Requests
+  running finish first; new ones wait. `num_ctx` raises, never shrinks.
+- **Modules** (`modules.py`, `neutrino.py`): Neutrino-2, always with its
+  4-bit cache and one conversation slot (with two, or with the standard cache
+  at 131k, it forgot its prompt cache), at 131k from the start: 0.8 GB more
+  than 32k. 1.5 GB is kept free for what long prompts add.
+- **Fixed on the way**: a model squeezed in with layers in RAM had that
+  smaller size remembered as its need (bonsai: 6.4 GB for 9.6), so it was
+  squeezed again; now it is not, and it moves back too. An engine that did
+  not fit was restarted every few seconds while waiting; now when something
+  frees up.
+- **On the box** (second server, real models): bonsai and gemma in turn: no
+  unloading after the first load, 79 and 91 tok/s. gemma from 32k to 131k
+  over an 83k-token conversation, cache kept, first fact recalled; bonsai to
+  64k likewise. bonsai, gemma, neutrino-2, transcription and voice together:
+  all loaded at the end; too much for two cards, so bonsai ran at 15 tok/s
+  with layers in RAM. neutrino-2: 115 tok/s on GPU0, tools, thinking,
+  122k-token prompt in 36 s. `cache_bench`: reuse unchanged (77.9%).
+  `replay.py`, which does not simulate offloading: 46 loads against 45.
+- 267 tests pass; `deploy/check.sh` 14 of 14 after the restart. **Still to do**: sallm reading
+  `context_window_max`.
+
+**M7 fix (2026-12-25): the image part of a model, and crashed engines; built,
+not deployed.** medgemma2:26b next to gemma4:26b, with the experts of 27
+layers in RAM, said it was ready and died on the first image; the requests
+just after it failed too.
+
+- **Cause**: free memory was counted as total - used, but the driver keeps 370
+  MiB of each card for itself, more than the 256 MiB margin. The load lacked 4
+  MB for the 151 MB the image part works in. llama-server only logs that,
+  answers text, and crashes on an image. gemma4:e4b-it-qat had started like
+  that 17 times since 2026-12-12, qwen4:35b-a3b once.
+- `gpu.py`: a card's `total` is now used + free, what programs can have.
+- `estimate` counts `IMAGE_BUFFER` (256 MiB) for models with a projector.
+- `engine.image_part_failed` finds it in the log at load: `ImageOutOfMemory`,
+  handled like any load that did not fit (more experts to RAM, or unload
+  something), and at last the image part goes to the CPU (`image_cpu`,
+  `--no-mmproj-offload`) until the next load.
+- A crash before the first byte of an answer is `EngineCrashed`: the request
+  is sent once more, to a new engine (chat, generate, completions). A second
+  crash is an error that says so. Embeddings only get the clear error.
+- **On the box** (second server, GPU0 filled up to 6988 MiB free): auto takes
+  30 layers and reads images in 0.6-0.8 s; with 27 forced, the same buffer
+  fails, the image part moves to the CPU, images in 0.9-1.1 s. The 26 s of the
+  very first image did not come back; not explained, probably the experts'
+  first read from disk.
+- `tests/test_image_memory.py`: 12 tests, some on a stand-in process that
+  really dies. 375 tests pass.
+
+**M8 — Self-tuning from our own logs (planned 2026-12-24; phases 1 to 4 built, not deployed)**
+
+Measured from the logs of 2026-12-12 to 24 (the first two days include
+tests; nearly all of it predates M7, so thrash and repeated engine starts are
+left out here: M7 is meant to have fixed them).
+
+| Where the time goes | Measured | Lever |
+|---|---|---|
+| Writing tokens: 81% of LLM engine time (19,100 s against 4,400 s reading prompts) | bonsai-2:27b writes 69 tok/s alone and 65 per slot with two busy, so two slots give ~1.9x. On 12-24, 8 of 56 requests queued, 172 s in all | more slots when requests queue; speculative decoding without a draft model |
+| Long prompts on bonsai-2:27b | 522 prompts of 8k+ tokens took 2,419 s to read; 44% reused, and over half of them reused less than a quarter | unknown until we log why (new text, or a cache lost) |
+| Parking for another conversation | 1,388 saves, 223 came back (11% from 12-14 on). Up to 450 MB each, 0.15-0.45 s, and the other slot slows down meanwhile | park only when a return is likely |
+| Speech memory estimate | 126 s of audio on parakeet: 5.0 GB predicted; 300 s: 11.9 GB. A straight line through the same samples says 0.3 and 0.6 GB (they stop at 13 s, so the truth is in between) | fit a fixed part plus a slope, not the worst ratio |
+| Reloads | 1.5 s (bonsai) and 3.3 s (gemma4:26b) from page cache | little to gain: no demand forecasting for now |
+
+Defects found on the way (small, fix first):
+- **A pin leaks to extra instances.** `use()` sets keep_alive to -1 for any
+  instance of a pinned model, so `tts/kokoro@cpu` never unloads: 8.8 GB of RAM
+  held on 12-24. `is_pinned` already says pins hold the default instance only.
+- **`work_need` inflates itself.** After an out-of-memory, `audio.run` records
+  its own estimate, margin included, as if measured; the next one adds the
+  margin again (diarization: 22.1 then 27.7 GB, on 16 GB cards). And one short
+  clip sets the ratio for all lengths (90 MB for 2.8 s). Requests with device
+  `auto` would be sent to the CPU for it. Today parakeet's go there because
+  the client asks (`cpu`): 27x real time, against 138-177x in the few long
+  GPU runs we have.
+- `server.log` is 27.9 MB, 95% of it access lines, mostly the TUI's polls, and
+  is never rotated.
+
+Why no learning today: requests live 15 minutes in memory (`stats.py`) and
+`/metrics` keeps totals, not cases. Nothing can be fitted or replayed.
+
+Phases:
+1. **Defects above, and a request log.** SQLite in the data dir: requests
+   (model, client, class, tokens, reused, wait, slots busy, speed), loads,
+   parks and whether each came back, speech memory. No text: salted hashes of
+   the prompt's blocks (1,024 characters, ~300 tokens), which tell new text
+   from a lost cache. 90 days.
+2. **Estimators** (`learn.py`, plain Python, no LLM, no numpy). Each has a
+   fallback to today's rule below a minimum of samples:
+   - parking: return rate per model, size and client (Beta counts that fade);
+     park when rate × time saved > time to save;
+   - speech memory: fixed part + slope per model, high quantile; an
+     out-of-memory is a lower bound, not a sample;
+   - reading and writing speed per layout, for eviction scores (replaces the
+     fixed `PREFILL_S_PER_TOKEN`).
+3. **Slots that follow the queue.** 2 to 4 for models whose measured speed
+   scales; changed only when idle, kept only if tokens/s in all went up.
+   Try `--spec-type ngram-mod` on bonsai (the engine has it; untested on this
+   architecture).
+4. **Offline tuner.** Replay the request log through the simulator
+   (`bench/replay.py`, extended to parking, contexts and M7 layouts) and search
+   the scheduler knobs nightly on the CPU, at idle. Fit on older days, judge on
+   the latest.
+
+Safety: `self_tune: off | suggest | apply`, default `suggest`, like
+`auto_demote`. A change is logged with what it was expected to gain, checked
+against what it did, and undone if worse. Pins and values set by hand win.
+
+Backtest of the parking rule, on the real sequence of parks (net seconds over
+the 12 days, by the time a save takes):
+
+| Rule | 0.15 s | 0.20 s | 0.40 s |
+|---|---|---|---|
+| today (512+ tokens) | +242 | +172 | -105 |
+| fixed 3,000+ tokens | +239 | +210 | +93 |
+| learned return rate | +365 | +345 | +263 |
+| perfect foresight | +416 | +405 | +369 |
+
+So it learns well but is worth minutes, not hours: slots and long prompts
+(phases 1 and 3) are where the large gains can be.
+
+Exit: 450+ requests logged with a cause for every prompt read again; bonsai
+tokens/s in all up 30% when requests queue; speech memory within 30% of
+measured at 30, 120 and 300 s; no setting changed without a record.
+
+**M8 progress (2026-12-24): phase 1 built, not deployed.**
+- Pins: an extra instance (`name@cpu`, `name@CUDA0`) of a pinned model now
+  has the model's own keep_alive and unloads when idle.
+- Speech memory (`fit_work`): a fixed part plus a slope, raised to cover every
+  measurement; beyond the longest one, in proportion to it. An out-of-memory
+  is stored as a lower bound (7 days, dropped when longer audio fits in
+  less), and stored "measurements" larger than any card are discarded.
+  Measured on GPU1 against what the samples up to 13 s predicted: parakeet at
+  30 s 0.24 GB (0.32 predicted; 1.19 before), 120 s 0.90 (1.27; 4.76), 300 s
+  3.94 (3.17; 11.91). At 300 s it is 20% low, since memory grows faster than
+  the audio: one long request corrects it, and an out-of-memory moves on to
+  the next device as before.
+- `server.log`: 5 files of 10 MB; successful admin GETs are left out
+  (uvicorn's `access_log=False` did not do it: the logger is shared).
+- Request log (`reqlog.py`, `home/requests.db`, mode 600): requests, loads,
+  unloads, parked caches and how each ended, speech memory. Written by its own
+  thread from server start; `request_log_days` (90; 0 stops recording).
+  `sallama history [MODEL] [--since 24h] [--json]`, `/admin/history`: time
+  reading and writing, tokens read again by cause (`reload`, `slot_taken`,
+  `other_conversation`, `engine`), speed by slots busy, parks by outcome.
+- Checked on a second server with real models: reuse, parking, restoring and
+  a reload recorded as they happened, and a shared start that was read again
+  got its cause. 285 tests pass.
+
+**M8 progress (2026-12-24): phase 2 built, not deployed.** `learn.py`; what it
+knows is rebuilt at start from the last 14 days of the request log.
+- `self_tune: off | suggest | apply` (default `suggest`). Measured speeds
+  replace guesses in `suggest` and `apply`; the parking rule is scored in both
+  and followed only in `apply`.
+- Speeds: a fading straight line (fixed part + slope) of seconds to read and to
+  write, per instance, device and experts in RAM. Reading replaces
+  `PREFILL_S_PER_TOKEN` in eviction scores after 5 measurements. Writing is
+  only reported until phase 3.
+- Parking: return rate by model, client and size (wider groups until there
+  are 10 cases), times what a return saves (measured reading, less restoring,
+  by the share of restored caches that was really reused), against measured
+  saving time. Whether a conversation came back is known for skipped caches
+  too, so the rule is always scored against parking everything, and is not
+  followed while it is more than 5 s behind. 1 skip in 20 is parked anyway.
+  At unload everything is parked as before.
+- Backtest of this code on the logged parks (1,562, of which 254 came back;
+  net seconds, by the time a save takes):
+
+  | Rule | 0.15 s | 0.20 s | 0.40 s |
+  |---|---|---|---|
+  | today | +421 | +343 | +31 |
+  | learned | +545 | +524 | +441 |
+  | perfect foresight | +617 | +605 | +562 |
+
+  It saves 551 caches instead of 1,562 (at 0.20 s) and keeps 205 of the 254
+  returns. The old logs have no client, and reading speeds were fixed per
+  model.
+- Known bias: a return is known at once, a cache that is not needed only after
+  the cool-down (30 min). In a burst the return rate reads high, so it parks
+  more than it should, never less.
+- Speech memory: between measured lengths it goes from one to the next (a line
+  through all of them would say twice too much at 120 s); 5 measurements are
+  kept per doubling of the length, so short clips no longer push out a long
+  one. Beyond the longest it is the phase 1 estimate, 20% low at 300 s.
+- Checked on a second server (gemma4:e2b, one slot, `apply`, cool-down 3 s):
+  one conversation among one-off prompts: 33 of 33 returns restored, 19
+  one-offs not parked, none missed. 304 tests pass.
+- Next: restart, a few days in `suggest`, look at `sallama history`, then
+  `apply`.
+
+**M8 progress (2026-12-24): phase 3 built, not deployed.**
+- What slots give, from bonsai's engine log by the average number of requests
+  running while each was written: 71 tok/s with one, 118 in all with two (1.66x;
+  the 1.9x in the table above compared single requests). Three and four are not
+  measured on the GPU: both cards were in use. The rule measures them itself.
+- `learn.SlotRule`: one more slot (up to `slots_max`, 4) when 3 or more requests
+  waited 10 s or more in all for a slot within a day, and the last slot makes
+  writing at least 1.1x faster in all. Once 5 requests were written with all
+  slots busy the change is judged by the same 1.1x: kept, or undone and not
+  tried again for a week. Never below the settings; a `parallel` set by hand is
+  left alone.
+- Slots share one context, so it grows with them: 9 in 10 requests must fit
+  beside each other (bonsai's end at up to 18k tokens, so 3 slots mean 64k). It
+  must fit on the GPU without unloading anything, else it is tried again in an
+  hour.
+- Changed only after 60 s idle, one model at a time, in `self_tune: apply`;
+  `suggest` logs the advice and shows it in `sallama history`. Changes are kept
+  in the request log (`changes`: reason, expected, measured, outcome) and stand
+  after a restart.
+- Parked caches survive a change: saved with 2 slots, restored with 3, 603 of
+  614 tokens reused. So the number of slots left the fingerprint, which means
+  caches parked by the version before are dropped once.
+- `--spec-type ngram-mod` runs on this architecture (bonsai-2:9b, on the CPU):
+  copying code with one fix 18.5 -> 24.0 tok/s (268 of 311 drafted tokens
+  accepted); code with an edit every few lines 20.2 -> 16.0; new text the same.
+  It depends on the work, so it stays off; `extra_args` can turn it on.
+- `bench/slots.py` measures all this on a GPU with room (12 GB for bonsai).
+- Checked on a second server (qwen3.5:0.8b on the CPU, `apply`, idle time cut to
+  2 s): requests queued, 2 -> 3 slots, 94 -> 125 tok/s in all, still 3 after a
+  restart. 315 tests pass.
+- Next: the +30% of the exit line is to be seen on bonsai in real use.
+
+**M8 progress (2026-12-24): phase 4 built, not deployed.**
+- `tuner.py`, not `bench/replay.py` extended: the simulator has to know placement,
+  evictions, parked caches and M7 layouts, and to run on the server. Each night
+  after 03:00, once idle for 10 minutes, a separate process at the lowest
+  priority replays up to 28 days of the request log and searches `keep_alive`,
+  `min_residency` and `offload_protect`. `sallama tune` runs it now.
+- What it minimises: seconds requests waited for loads, for room and for prompts
+  read again.
+- Guards: 200+ requests over 4+ days; the simulation must give the loads that
+  really happened (within 35%), else it says nothing; searched on the older 70%
+  of the days, and must win on the latest 30% by 5% and 20 s a day, and still
+  by 10 s without its best day (one busy hour made a 10 minute `keep_alive` look
+  good). Values set by hand are left alone.
+- `self_tune: apply` sets the change without touching the config file, judges it
+  after 3 days and 100 requests, and undoes it if worse, or after 14 days
+  without enough requests. `suggest` shows it in `sallama history`.
+- Checked on the engine logs of 12-14 to 12-24 (12,062 requests; conversations
+  unknown): 301 loads simulated, 306 real; 0.75 s to run. It finds nothing worth
+  changing: the best is 14 s a day of about 172, chat models only. On the
+  scheduler from before M7 it finds the waits M7 removed (423 s a day). So the
+  settings are near the best it can find, and its use is to notice when the
+  work changes.
+- The terminal UI: switching tabs in the first seconds made the old and the new
+  tab take turns for up to 10 s and lose keys; fixed.
+
+**M9 — Model watch (planned 2026-12-24; phases 1 to 3 built, not deployed)**
+
+Once a day: is there a model that would serve us better than one we use?
+Tried the sources on 12-24, all without a login:
+
+| Source | Gives | Limits |
+|---|---|---|
+| `registry.ollama.ai` manifests | a newer build under a tag we have (digest differs) | all 9 checked were current |
+| `/api/datasets?filter=benchmark:official`, `/api/datasets/{id}/leaderboard` | 50 official benchmarks, scores with model size | GPQA and SWE-bench Verified: 222 rows, none verified; GPQA's first is an unknown model claiming 100% |
+| `/api/models/{id}?expand[]=evalResults` | one model's scores | not a documented REST path (documented for the Python client) |
+| `lmarena-ai/leaderboard-dataset` (`/rows`, see below) | human votes with error margins, updated daily (434 text models, 233 open) | chat taste; few small models |
+| `/api/models?filter=gguf&sort=trendingScore` | new GGUFs, architecture, context, licence, base model | popularity, many "uncensored" copies |
+| `mteb/results`, `hf-audio/open-asr-leaderboard` | embeddings, speech-to-text | to be read in phase 2 |
+
+HF calls its eval results "a work in progress feature": each source is an
+adapter that may fail alone, and the page says how old its data is.
+
+Pipeline (`watch.py`, in the server; daily with a random offset, cached with
+ETags; `sallama watch run` by hand):
+1. **What we use**: from the M8 request log: share of requests, tasks (tools,
+   images, long context, embeddings, speech), speed, memory.
+2. **Gates**: the engine knows the architecture (`muse-glimmer` yes,
+   `nemochonk` no, on the current build; otherwise "needs an engine update"),
+   a quant fits these cards at a useful speed (`estimate_vram`, M7 layouts),
+   context, tools and vision not lost, licence.
+3. **Score** against the model in use, only on benchmarks both have. One
+   self-reported score never alerts: two independent sources, or Arena with
+   margins that do not overlap. Copies and fine-tunes count as their base.
+   The base is often missing from a GGUF (bonsai-2, qwen4, gemma4 e4b have
+   none), so a small hand-kept `watch.models` map completes it.
+4. **Trial** (asked for, never automatic): pull it, run it on the idle GPU at
+   `batch`, compare speed, memory and answers on our own prompts. Those need
+   an opt-in sample of real requests, kept on this machine.
+5. **Tell**: `sallama watch`, a TUI tab, `/admin/watch`, a metric. Levels:
+   update of a tag we have; better at the same size; worth a look. Each says
+   why, the size on our cards, and the command to pull. `dismiss` silences a
+   model until its next version. Embedding models carry a warning: a new one
+   means computing every stored vector again.
+
+Privacy: only public lists are fetched and matched here, without a token or
+our model names, except tag checks, which ask Ollama's registry about the tags
+we have, as `pull` does. `watch: off` stops it all. Nothing is ever pulled or
+replaced by itself.
+
+Phases: (1) tag updates, gates, Arena and HF benchmarks, CLI; (2) embeddings,
+speech, TUI, metric; (3) trials. Phase 1 needs nothing from M8.
+
+Exit: a week of daily runs with no failed day unnoticed and no alert on a
+single self-reported score; one trial ending in a switch or a reasoned no.
+
+**M9 progress (2026-12-24): phases 1 to 3 built, not deployed.** `watch.py`,
+`trial.py`; what differs from the plan:
+- Arena is read through the dataset server's `/rows`, a page at a time. `/filter`
+  hung after ten questions at once. No ETags: a check is about 30 s and some
+  hundred small requests a day.
+- The architecture test reads the names in `libllama.so`; the size test uses the
+  real file sizes of each repository, at 4 bits or more unless the model was
+  made for fewer. A mixture-of-experts model that does not say so in its name
+  is judged as a dense one, so some are held back as too large.
+- "Newer version" (same family, higher number, about the same size) is a level
+  of its own evidence: worth a look, whatever the scores.
+- Embeddings: MTEB's results repository, five retrieval tasks, 25 models a run
+  (GitHub allows 60 questions an hour without a login), kept 30 days. Speech: only
+  rows the open ASR leaderboard measured itself; parakeet-tdt-0.6b-v3 has none,
+  so it is not compared.
+- What it cannot match is not compared and not mentioned: a fine-tune under its
+  own name (d3, qwythos) needs a line in `watch.models`.
+- What was scored higher but fails a gate is listed apart, with the reason.
+- Trials: ten questions a program can check, and the last `watch.samples`
+  requests, off by default, the only place prompts are written.
+- First real check, with no request log yet, so against every model installed:
+  Ternary-Bonsai-2.5-27B (newer version of bonsai-2:27b, 8.3 GB, one card);
+  gemma-4-31B (Arena 1452 against 1435, but both cards); Qwen3-Embedding-4B
+  (0.678 against 0.585 on five tasks); ARK-ASR-3B (4.8% against whisper's 7.4%, no
+  worker for it). Held back as too large: GLM-5.3-Flash, Qwen3.8-Flash-Next,
+  Ornith-1.5-397B. All tags current.
+- First real trial, two installed models, 80 s: qwen3.5:4b 10 of 10, 207 tok/s,
+  4.7 GB; qwen3.5:0.8b 2 of 10, 757 tok/s, 2.3 GB (it thinks until it runs out).
+- 363 tests pass. The exit line needs a week of use.
+
 **Later, only if the numbers ask for it**: vLLM engine for safetensors models
-with high concurrency; MoE expert offload with ik_llama.cpp for
-`qwen4:35b-a3b`.
+with high concurrency.
 
 ## 9. Testing
 

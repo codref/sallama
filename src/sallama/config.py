@@ -16,6 +16,7 @@ import yaml
 
 from .engines import OLLAMA_LIB as _OLLAMA_LIB
 from .engines import default_root, engine_env
+from .layout import parse_offload
 from .scheduler import Rule, check_priority
 
 
@@ -134,6 +135,42 @@ class SpeechSettings:
 
 
 @dataclass
+class ModulesSettings:
+    """Engine modules (M7, modules.py)."""
+
+    # Modules whose licence the owner accepted (neutrino: Fermion Community
+    # License); they neither install nor run otherwise.
+    accept_licenses: list[str] = field(default_factory=list)
+
+
+@dataclass
+class WatchSettings:
+    """Daily check for better models (M9, watch.py)."""
+
+    enabled: bool = True
+    # Our model -> the Hugging Face model whose scores stand for it, when its
+    # name and file do not say: {"bonsai-2:27b": "Qwen/Qwen3.8-27B"}.
+    models: dict[str, str] = field(default_factory=dict)
+    # Keep the last so many real requests, text included, in this machine's
+    # data folder, to try a new model on them (samples.py). 0: none.
+    samples: int = 0
+
+
+def parse_watch(raw) -> WatchSettings:
+    if raw is None:
+        return WatchSettings()
+    if not isinstance(raw, dict):  # watch: off
+        return WatchSettings(enabled=parse_bool(raw))
+    w = WatchSettings()
+    if raw.get("enabled") is not None:
+        w.enabled = parse_bool(raw["enabled"])
+    w.models = {str(k): str(v) for k, v in (raw.get("models") or {}).items()}
+    if raw.get("samples") is not None:
+        w.samples = max(0, int(raw["samples"]))
+    return w
+
+
+@dataclass
 class SplitSettings:
     """Parallel chunked transcription (M4b)."""
 
@@ -155,6 +192,21 @@ class ModelSettings:
     draft: bool | None = None  # speculative decoding with the manifest's draft layer; None = on
     pin: bool | None = None  # always loaded, never evicted or unloaded when idle
     priority: str | None = None  # class of its requests unless a client rule or header says otherwise
+    on_congestion: list[str] | None = None  # its own ladder (M6); None: the scheduler's
+    # Models that may serve its requests when it cannot be loaded (M6): names,
+    # or ["auto"] (a loaded model of the same kind and architecture, not
+    # larger); [] or None: none (substitution is opt-in).
+    substitutes: list[str] | None = None
+    # May run on the CPU when it cannot be loaded on a GPU, and be suggested
+    # for (or moved to) the CPU by auto-demote (M6). None: by cpu_kinds and
+    # cpu_max_gb.
+    cpu_fallback: bool | None = None
+    # Mixture-of-experts models (M7): "auto": keep some experts in RAM when
+    # that spares unloading a model in use; "off": never; a number: always
+    # that many layers. None: the scheduler's.
+    offload: str | int | None = None
+    # Largest context it may grow to on demand (M7); None: the scheduler's.
+    ctx_max: int | None = None
 
 
 def _default_park_dir() -> Path:
@@ -191,6 +243,59 @@ class SchedulerSettings:
     move_to_fit: bool = True
     # How long a load waits for busy models to finish when nothing else can make room.
     load_wait: float = 60.0
+    # Days of memory-congestion events kept on disk (congestion.py).
+    congestion_log_days: int = 14
+    # Days of the request log (reqlog.py: no text, only hashes); 0 stops
+    # recording and leaves what is there.
+    request_log_days: int = 90
+    # Rules learned from the request log (learn.py): off: fixed rules only;
+    # suggest: score them beside today's and report; apply: follow them.
+    # Measured speeds replace guesses in both.
+    self_tune: str = "suggest"
+    # Most slots self_tune may give a chat model whose requests queue (only
+    # without a parallel of its own in the settings).
+    slots_max: int = 4
+    # Keep free per GPU, beyond the estimate, what recent estimates missed
+    # by (90th percentile), from 256 MB up to safety_max_bytes.
+    safety_adaptive: bool = True
+    safety_max_bytes: int = 2 * 10**9
+    # What to do when a model cannot be loaded (M6), in order: "substitute"
+    # (an already loaded compatible model), "cpu", "refuse" (503). Steps not
+    # available yet are skipped; "refuse" is always last.
+    on_congestion: list[str] = field(default_factory=lambda: list(LADDER_STEPS))
+    # How long a load waits for busy models before stepping down the ladder
+    # (load_wait stays the ceiling when only "refuse" is left).
+    substitute_after: float = 5.0
+    # Circuit breaker per model instance: this many failed loads (out of
+    # memory, gave up waiting) within breaker_window refuse it for
+    # breaker_cooldown, doubling each time it opens again; 0 turns it off.
+    breaker_threshold: int = 3
+    breaker_window: float = 10 * 60
+    breaker_cooldown: float = 60.0
+    # A substituted response names the model asked for ("header": the real
+    # one only in X-Sallama-Served-By, for strict clients) or the one that
+    # answered ("model").
+    substitute_report: str = "header"
+    # Models that may run on the CPU unless they say otherwise (cpu_fallback):
+    # these kinds, up to this size. A large chat model on the CPU is no remedy.
+    cpu_kinds: list[str] = field(default_factory=lambda: ["embedding"])
+    cpu_max_bytes: int = 2 * 10**9
+    # After auto_demote_threshold congestion events in a day, a model allowed
+    # on the CPU is: off: nothing; suggest: a recommendation (UI, admin);
+    # apply: moved there (device: cpu, pin: true written to the config).
+    auto_demote: str = "suggest"
+    auto_demote_threshold: int = 5
+    # Experts of mixture-of-experts models in RAM (M7, layout.py), at most
+    # this much over all models, and never into ram_reserve_bytes.
+    offload: str = "auto"
+    offload_max_ram_bytes: int = 48 * 10**9
+    # A model used this recently is worth keeping: another one goes partly
+    # to RAM rather than unload it. Also how long a model stays in such a
+    # layout before moving back to the GPU when there is room.
+    offload_protect: float = 10 * 60
+    # Chat contexts grow on demand, doubling up to this (or the model's own
+    # ctx_max, and never beyond what it was trained for).
+    ctx_max: int = 131072
 
 
 # Scheduler knobs that `sallama scheduler KEY VALUE` and the UI may change.
@@ -198,7 +303,70 @@ SCHEDULER_KEYS = {
     "min_residency": "duration", "cooldown": "duration", "parking": "bool", "park_ram_gb": "gb",
     "page_cache_gb": "gb", "ram_reserve_gb": "gb", "move_to_fit": "bool", "load_wait": "duration",
     "affinity": "bool", "park_min_tokens": "int", "default_priority": "priority",
+    "congestion_log_days": "int", "request_log_days": "int", "self_tune": "demote", "slots_max": "int", "safety_adaptive": "bool", "safety_max_gb": "gb",
+    "on_congestion": "ladder", "substitute_after": "duration", "breaker_threshold": "int",
+    "breaker_window": "duration", "breaker_cooldown": "duration", "substitute_report": "report",
+    "cpu_kinds": "kinds", "cpu_max_gb": "gb", "auto_demote": "demote", "auto_demote_threshold": "int",
+    "offload": "offload", "offload_max_ram_gb": "gb", "offload_protect": "duration", "ctx_max": "ctx",
 }
+
+DEMOTE_MODES = ("off", "suggest", "apply")
+CPU_KINDS = ("embedding", "completion")
+
+
+def parse_offload_mode(value) -> str:
+    mode = parse_offload(value)
+    if not isinstance(mode, str):
+        raise ValueError("offload must be auto or off here (a number of layers is set per model)")
+    return mode
+
+
+def parse_kinds(value) -> list[str]:
+    if value is None or value is False:
+        return []
+    items = value if isinstance(value, (list, tuple)) else str(value).replace(";", ",").split(",")
+    kinds = [str(i).strip().lower() for i in items if str(i).strip()]
+    if kinds in (["none"], ["off"]):
+        return []
+    for k in kinds:
+        if k not in CPU_KINDS:
+            raise ValueError(f"cpu_kinds: unknown kind {k!r}; use: {', '.join(CPU_KINDS)}")
+    return list(dict.fromkeys(kinds))
+
+SUBSTITUTE_REPORTS = ("header", "model")
+
+
+def parse_substitutes(value) -> list[str]:
+    """"auto", a list or "a:1,b:2"; "off"/"none"/"" is no substitutes."""
+    if value is None or value is False:  # YAML reads a bare off/no as false
+        return []
+    items = value if isinstance(value, (list, tuple)) else str(value).replace(";", ",").split(",")
+    names = [str(i).strip() for i in items if str(i).strip()]
+    if not names or [n.lower() for n in names] in (["off"], ["none"], ["no"]):
+        return []
+    if any(n.lower() == "auto" for n in names):
+        if len(names) > 1:
+            raise ValueError('substitutes: "auto" or a list of models, not both')
+        return ["auto"]
+    return list(dict.fromkeys(names))
+
+LADDER_STEPS = ("substitute", "cpu", "refuse")
+
+
+def parse_ladder(value) -> list[str]:
+    """Steps from a list or "substitute,cpu,refuse"; "refuse" always ends it."""
+    items = value if isinstance(value, (list, tuple)) else str(value).replace(";", ",").split(",")
+    steps = []
+    for item in items:
+        step = str(item).strip().lower()
+        if not step:
+            continue
+        if step not in LADDER_STEPS:
+            raise ValueError(f"unknown congestion step {step!r}; use: {', '.join(LADDER_STEPS)}")
+        if step not in steps:
+            steps.append(step)
+    steps = [s for s in steps if s != "refuse"]
+    return [*steps, "refuse"]
 
 
 @dataclass
@@ -254,6 +422,8 @@ class Settings:
         default_factory=lambda: ModelSettings(device="CUDA1", keep_alive=600.0, priority="speech")
     )
     speech: SpeechSettings = field(default_factory=SpeechSettings)
+    modules: ModulesSettings = field(default_factory=ModulesSettings)
+    watch: WatchSettings = field(default_factory=WatchSettings)
     models: dict[str, ModelSettings] = field(default_factory=dict)
     scheduler: SchedulerSettings = field(default_factory=SchedulerSettings)
     # Requests' class: header X-Sallama-Priority, else these rules, else the
@@ -264,6 +434,32 @@ class Settings:
     # set a device themselves (16 GB cards, minus room for KV cache).
     single_gpu_max_bytes: int = 13 * 10**9
     big_model_device: str = "CUDA0,CUDA1"
+    # Set in the file by hand (keep_alive and scheduler keys): the nightly
+    # tuner (tuner.py) leaves them alone.
+    by_hand: set[str] = field(default_factory=set)
+    # Values the tuner found, used with ``self_tune: apply``, and the ones
+    # they stand in for.
+    tuned: dict[str, float] = field(default_factory=dict)
+    _untuned: dict[str, float] = field(default_factory=dict)
+
+    def knob(self, name: str) -> float:
+        return self.keep_alive if name == "keep_alive" else getattr(self.scheduler, name)
+
+    def _set_knob(self, name: str, value: float) -> None:
+        setattr(self if name == "keep_alive" else self.scheduler, name, value)
+
+    def use_tuned(self, fresh: bool = False) -> None:
+        """Put the tuner's values in place, or take them out when they no
+        longer apply. ``fresh``: the settings were just read from the file."""
+        if not fresh:
+            for name, value in self._untuned.items():
+                self._set_knob(name, value)
+        self._untuned = {}
+        if self.scheduler.self_tune == "apply":
+            for name, value in self.tuned.items():
+                if name not in self.by_hand:
+                    self._untuned[name] = self.knob(name)
+                    self._set_knob(name, value)
 
     @property
     def models_dir(self) -> Path:
@@ -292,6 +488,11 @@ class Settings:
             draft=own.draft if own.draft is not None else base.draft,
             pin=bool(own.pin if own.pin is not None else base.pin),
             priority=own.priority or base.priority,
+            on_congestion=own.on_congestion or base.on_congestion,
+            substitutes=own.substitutes if own.substitutes is not None else base.substitutes,
+            cpu_fallback=own.cpu_fallback if own.cpu_fallback is not None else base.cpu_fallback,
+            offload=own.offload if own.offload is not None else base.offload,
+            ctx_max=own.ctx_max or base.ctx_max,
         )
 
     def apply(self, other: "Settings") -> list[str]:
@@ -300,10 +501,11 @@ class Settings:
         for name, value in self.cli_overrides.items():
             setattr(other, name, value)
         for name in ("keep_alive", "registry", "embedding_defaults", "completion_defaults", "speech_defaults",
-                     "speech", "models", "engine",
+                     "speech", "modules", "watch", "models", "engine",
                      "single_gpu_max_bytes", "big_model_device", "scheduler", "priority_rules",
-                     "default_priority"):
+                     "default_priority", "by_hand"):
             setattr(self, name, getattr(other, name))
+        self.use_tuned(fresh=True)
         return [
             name for name in ("home", "host", "port", "admin_socket")
             if getattr(self, name) != getattr(other, name)
@@ -321,7 +523,24 @@ def _model_settings(raw: dict | None) -> ModelSettings:
         draft=bool(raw["draft"]) if raw.get("draft") is not None else None,
         pin=bool(raw["pin"]) if raw.get("pin") is not None else None,
         priority=check_priority(raw["priority"]) if raw.get("priority") else None,
+        on_congestion=parse_ladder(raw["on_congestion"]) if raw.get("on_congestion") else None,
+        substitutes=parse_substitutes(raw["substitutes"]) if raw.get("substitutes") is not None else None,
+        cpu_fallback=parse_bool(raw["cpu_fallback"]) if raw.get("cpu_fallback") is not None else None,
+        offload=parse_offload(raw["offload"]) if raw.get("offload") is not None else None,
+        ctx_max=parse_ctx(raw["ctx_max"]) if raw.get("ctx_max") is not None else None,
     )
+
+
+def parse_ctx(value) -> int:
+    """Tokens: 131072 or "128k"."""
+    text = str(value).strip().lower()
+    try:
+        n = int(text.removesuffix("k")) * (1024 if text.endswith("k") else 1)
+    except ValueError:
+        raise ValueError(f"expected a number of tokens (e.g. 128k), not {value!r}") from None
+    if n < 512:
+        raise ValueError(f"context out of range: {n}")
+    return n
 
 
 def parse_bool(value) -> bool:
@@ -338,17 +557,38 @@ def parse_bool(value) -> bool:
 def _scheduler_settings(raw: dict | None) -> SchedulerSettings:
     raw = raw or {}
     s = SchedulerSettings()
-    for key in ("min_residency", "cooldown", "load_wait"):
+    for key in ("min_residency", "cooldown", "load_wait", "substitute_after", "breaker_window", "breaker_cooldown",
+                "offload_protect"):
         if raw.get(key) is not None:
             setattr(s, key, parse_keep_alive(raw[key], getattr(s, key)))
-    for key in ("parking", "move_to_fit", "affinity"):
+    for key in ("parking", "move_to_fit", "affinity", "safety_adaptive"):
         if raw.get(key) is not None:
             setattr(s, key, parse_bool(raw[key]))
-    if raw.get("park_min_tokens") is not None:
-        s.park_min_tokens = int(raw["park_min_tokens"])
-    for key in ("park_ram", "page_cache", "ram_reserve"):
+    if raw.get("on_congestion") is not None:
+        s.on_congestion = parse_ladder(raw["on_congestion"])
+    if raw.get("cpu_kinds") is not None:
+        s.cpu_kinds = parse_kinds(raw["cpu_kinds"])
+    for key in ("auto_demote", "self_tune"):
+        if raw.get(key) is not None:
+            mode = "off" if raw[key] is False else str(raw[key]).lower()
+            if mode not in DEMOTE_MODES:
+                raise ValueError(f"{key} must be one of: {', '.join(DEMOTE_MODES)}")
+            setattr(s, key, mode)
+    if raw.get("substitute_report"):
+        if str(raw["substitute_report"]).lower() not in SUBSTITUTE_REPORTS:
+            raise ValueError(f"substitute_report must be one of: {', '.join(SUBSTITUTE_REPORTS)}")
+        s.substitute_report = str(raw["substitute_report"]).lower()
+    for key in ("park_min_tokens", "congestion_log_days", "request_log_days", "slots_max", "breaker_threshold",
+                "auto_demote_threshold"):
+        if raw.get(key) is not None:
+            setattr(s, key, int(raw[key]))
+    for key in ("park_ram", "page_cache", "ram_reserve", "safety_max", "cpu_max", "offload_max_ram"):
         if raw.get(f"{key}_gb") is not None:
             setattr(s, f"{key}_bytes", int(float(raw[f"{key}_gb"]) * 10**9))
+    if raw.get("offload") is not None:
+        s.offload = parse_offload_mode(raw["offload"])
+    if raw.get("ctx_max") is not None:
+        s.ctx_max = parse_ctx(raw["ctx_max"])
     if raw.get("park_dir"):
         s.park_dir = Path(raw["park_dir"]).expanduser()
     return s
@@ -403,6 +643,8 @@ def load_settings(path: str | Path | None = None) -> Settings:
             setattr(s.speech, key, bool(sp[key]))
     if sp.get("accept_licenses"):
         s.speech.accept_licenses = [str(x) for x in sp["accept_licenses"]]
+    s.modules.accept_licenses = [str(x) for x in (raw.get("modules") or {}).get("accept_licenses") or []]
+    s.watch = parse_watch(raw.get("watch"))
     split = sp.get("split") or {}
     for key in ("min_seconds", "chunk_seconds"):
         if key in split:
@@ -413,6 +655,9 @@ def load_settings(path: str | Path | None = None) -> Settings:
         s.speech.split.use_cpu = bool(split["use_cpu"])
     s.models = {name: _model_settings(m) for name, m in (raw.get("models") or {}).items()}
     s.scheduler = _scheduler_settings(raw.get("scheduler"))
+    s.by_hand = {k for k, v in (raw.get("scheduler") or {}).items() if v is not None}
+    if raw.get("keep_alive") is not None:
+        s.by_hand.add("keep_alive")
     s.priority_rules = [Rule.parse(r) for r in raw.get("priority_rules") or []]
     if raw.get("default_priority"):
         s.default_priority = check_priority(raw["default_priority"])

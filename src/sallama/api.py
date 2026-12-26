@@ -10,7 +10,9 @@ import asyncio
 import base64
 import contextlib
 import json
+import logging
 import math
+import re
 import struct
 import time
 from datetime import datetime, timezone
@@ -20,13 +22,15 @@ from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 
 from . import __version__, audio, chat, gguf, metrics, sessions, speech
 from .config import Settings, load_settings
-from .engine import EngineError, InputTooLong, UpstreamError
+from .engine import EngineCrashed, EngineError, InputTooLong, ModelUnavailable, OutOfMemory, UpstreamError
 from .gpu import ram_status, vram_by_pid
 from .manager import ModelManager
 from .names import ModelName
 from .pull import pull
 from .scheduler import RequestInfo, current_request
 from .store import MT_LICENSE, MT_SYSTEM, MT_TEMPLATE, Model, ModelNotFound, Store
+
+log = logging.getLogger(__name__)
 
 
 class APIError(Exception):
@@ -58,6 +62,7 @@ async def embed(
     started = time.monotonic()
     requested_at = time.time()
     async with manager.use(model_name, keep_alive) as loaded:
+        served = _routed_headers(loaded)
         engine = loaded.engine
         # Loaded by this request: report the load time, as Ollama does.
         load_s = engine.load_seconds if engine.loaded_at >= requested_at else 0.0
@@ -84,6 +89,7 @@ async def embed(
         "prompt_eval_count": tokens,
         "total_duration": int((time.monotonic() - started) * 1e9),
         "load_duration": int(load_s * 1e9),
+        "_headers": served,  # popped by the endpoints: who served it, if another model did
     }
 
 
@@ -117,8 +123,81 @@ def _session(body: dict) -> sessions.Session | None:
 
 
 def _window_header(lease) -> dict[str, str]:
-    """The window the request ran with, so clients can size their prompts."""
-    return {"X-Context-Window": str(lease.spec.ctx_per_slot)}
+    """The window the request ran with, so clients can size their prompts;
+    and, when another model served it (M6 substitution), which."""
+    headers = {"X-Context-Window": str(lease.spec.ctx_per_slot)}
+    headers.update(_routed_headers(lease))
+    return headers
+
+
+def _routed_headers(lease) -> dict[str, str]:
+    if not getattr(lease, "routed_from", None):
+        return {}
+    return {"X-Sallama-Routed-From": lease.routed_from, "X-Sallama-Served-By": lease.loaded.key}
+
+
+def _reported_name(manager: ModelManager, name: str, lease) -> str:
+    """The model name a response carries: the one asked for, unless
+    ``substitute_report`` is "model" and another model answered."""
+    if getattr(lease, "routed_from", None) and manager.settings.scheduler.substitute_report == "model":
+        return lease.loaded.model.name.display
+    return name
+
+
+def _note_needs(body: dict) -> None:
+    """What a model serving this request in place of the named one must take
+    (M6): an estimate of the prompt's tokens (generous: 3 characters a
+    token, plus the reply limit), images, tools."""
+    info = current_request.get()
+    if info is None:
+        return
+    messages = body.get("messages") if isinstance(body.get("messages"), list) else []
+    images, texts = 0, []
+    for m in messages:
+        content = m.get("content") if isinstance(m, dict) else m
+        if isinstance(content, list):  # an image is a few hundred tokens, not its base64 text
+            pictures = [p for p in content if isinstance(p, dict) and p.get("type") in ("image_url", "input_image")]
+            images += len(pictures)
+            m = {**m, "content": [p for p in content if p not in pictures]}
+        texts.append(json.dumps(m, ensure_ascii=False))
+    text = "\n".join(texts) if messages else str(body.get("prompt") or "")
+    log_text = text
+    if body.get("tools"):
+        tools = json.dumps(body["tools"], ensure_ascii=False)
+        text, log_text = text + tools, tools + text  # templates put the tools first
+    limit = body.get("max_tokens") or body.get("max_completion_tokens") or body.get("n_predict") or 0
+    limit = limit if isinstance(limit, int) and limit > 0 else 0
+    info.needs = {"prompt_tokens": len(text) // 3 + images * IMAGE_TOKENS + limit,
+                  "vision": bool(images), "tools": bool(body.get("tools")),
+                  # For the context (M7): the text to count, and room for the reply.
+                  # log_text: in the order the engine reads it, for the request
+                  # log, which keeps only hashes of it (reqlog.py).
+                  "body": body,  # kept only if watch.samples asks (trial.py)
+                  "text": text, "log_text": log_text, "image_tokens": images * IMAGE_TOKENS, "reply": min(limit, REPLY_ROOM)}
+
+
+IMAGE_TOKENS = 1200  # generous, for one image
+REPLY_ROOM = 4096  # most tokens kept for the reply when sizing the context, whatever max_tokens says
+_TOO_LONG = re.compile(r"\((\d+) tokens\) exceeds the available context|Prompt length (\d+) exceeds")
+
+
+def _grow_for(exc: Exception) -> bool:
+    """The engine counted the prompt and it is too long: note the exact count,
+    so that trying again makes the context grow. False if it said something
+    else, or this was the second try."""
+    info = current_request.get()
+    m = _TOO_LONG.search(str(exc)) if isinstance(exc, UpstreamError) else None
+    if m is None or info is None or info.needs.get("exact"):
+        return False
+    info.needs["exact"] = int(m[1] or m[2])
+    return True
+
+
+def _note_num_ctx(body: dict) -> None:
+    info, options = current_request.get(), body.get("options")
+    value = options.get("num_ctx") if isinstance(options, dict) else None
+    if info is not None and isinstance(value, int) and value > 0:
+        info.num_ctx = value
 
 
 def _usage_tokens(usage: dict | None) -> int:
@@ -129,6 +208,15 @@ def _usage_tokens(usage: dict | None) -> int:
     return int(usage.get("prompt_tokens") or 0) + int(usage.get("completion_tokens") or 0)
 
 
+def _worth_repeating(exc: EngineError) -> bool:
+    """Once more, then: the context can grow to hold the request, or the
+    engine crashed before it answered (the next try starts a new one)."""
+    if isinstance(exc, EngineCrashed):
+        log.warning("%s; trying once more", exc)
+        return True
+    return _grow_for(exc)
+
+
 async def _open_stream(manager: ModelManager, name: str, keep_alive, path: str, body: dict):
     """Load the model and open a streamed request to it.
 
@@ -136,8 +224,18 @@ async def _open_stream(manager: ModelManager, name: str, keep_alive, path: str, 
     errors raise here, so they become a proper HTTP error; the caller closes
     the stack when the stream ends, which also releases the model.
     """
-    stack = contextlib.AsyncExitStack()
     requested_at = time.time()
+    _note_needs(body)
+    try:
+        return await _try_open(manager, name, keep_alive, path, body, requested_at)
+    except EngineError as exc:
+        if not _worth_repeating(exc):
+            raise
+    return await _try_open(manager, name, keep_alive, path, body, requested_at)
+
+
+async def _try_open(manager: ModelManager, name: str, keep_alive, path: str, body: dict, requested_at: float):
+    stack = contextlib.AsyncExitStack()
     try:
         lease = await stack.enter_async_context(manager.use(name, keep_alive, session=_session(body)))
         engine = lease.engine
@@ -186,7 +284,7 @@ async def ollama_reply(
 ):
     """Run a streamed upstream request; answer in Ollama's format."""
     stack, resp, load_s, lease = await _open_stream(manager, name, keep_alive, path, up)
-    conv = chat.OllamaStream(name, generate=generate, load_seconds=load_s)
+    conv = chat.OllamaStream(_reported_name(manager, name, lease), generate=generate, load_seconds=load_s)
 
     async def close() -> None:
         lease.tokens = _usage_tokens(conv.usage)
@@ -200,6 +298,7 @@ async def ollama_reply(
             name, ok=not error, error=error, seconds=st["total_duration"] / 1e9 - load_s,
             prompt_tokens=st["prompt_eval_count"], cached_tokens=st.get("prompt_cache_count", -1),
             gen_tokens=st["eval_count"], gen_ms=st["eval_duration"] / 1e6,
+            prompt_ms=st["prompt_eval_duration"] / 1e6,
         )
 
     if not stream:
@@ -326,6 +425,7 @@ class _WhoIsAsking:
             user_agent=headers.get("user-agent", ""),
             header=headers.get("x-sallama-priority") or headers.get("x-sallm-priority"),
             session_header=headers.get("x-session-id"),
+            no_substitute=(headers.get("x-sallama-no-substitute") or "").strip().lower() in ("1", "true", "yes", "on"),
         )
         token = current_request.set(info)
         try:
@@ -387,6 +487,20 @@ def create_app(
         if request.url.path.startswith("/v1/"):
             return openai_error(status, exc.message)
         return ollama_error(status, exc.message)
+
+    @app.exception_handler(OutOfMemory)
+    async def _out_of_memory(request: Request, exc: OutOfMemory):
+        """Lack of memory is 503, not 500 (M6): with Retry-After and code
+        model_unavailable when the model cannot be loaded now."""
+        headers, code = {}, None
+        if isinstance(exc, ModelUnavailable):
+            headers["Retry-After"] = str(exc.retry_after)
+            code = "model_unavailable"
+        if request.url.path.startswith("/v1/"):
+            body = {"error": {"message": str(exc), "type": "server_error", "code": code}}
+        else:
+            body = {"error": str(exc), **({"code": code} if code else {})}
+        return JSONResponse(body, status_code=503, headers=headers)
 
     @app.exception_handler(EngineError)
     async def _engine_error(request: Request, exc: EngineError):
@@ -459,6 +573,8 @@ def create_app(
             # Not in Ollama's API: the window as served (model_info keeps the
             # trained length from the GGUF).
             "context_window": window,
+            # What it grows to when a request needs more (M7).
+            "context_window_max": await manager.context_window_max(model),
         }
 
     @app.get("/api/ps")
@@ -477,6 +593,8 @@ def create_app(
                 "expires_at": _iso(datetime.fromtimestamp(expires, tz=timezone.utc)) if expires else None,
                 "size_vram": vram.get(loaded.engine.pid or -1, 0),
                 "context_length": loaded.spec.ctx_size,
+                # Not in Ollama's API: weights kept in RAM to spare the GPU (M7).
+                "size_ram": manager.offloaded_bytes(loaded),
             })
         return {"models": out}
 
@@ -491,7 +609,8 @@ def create_app(
             dimensions=body.get("dimensions"),
             keep_alive=body.get("keep_alive"),
         )
-        return {"model": name, **result}
+        headers = result.pop("_headers")
+        return JSONResponse({"model": name, **result}, headers=headers)
 
     @app.post("/api/embeddings")
     async def api_embeddings_legacy(request: Request):
@@ -499,7 +618,7 @@ def create_app(
         body = await _json(request)
         name = _name_from(body)
         result = await embed(manager, name, [str(body.get("prompt", ""))], keep_alive=body.get("keep_alive"))
-        return {"embedding": result["embeddings"][0]}
+        return JSONResponse({"embedding": result["embeddings"][0]}, headers=result["_headers"])
 
     @app.post("/api/pull")
     async def api_pull(request: Request):
@@ -509,7 +628,8 @@ def create_app(
 
         async def events():
             try:
-                async for event in pull(store, name, registry=settings.registry, speech_settings=settings.speech):
+                async for event in pull(store, name, registry=settings.registry, speech_settings=settings.speech,
+                                        settings=settings):
                     yield json.dumps(event) + "\n"
             except Exception as exc:  # report in the stream, as Ollama does
                 yield json.dumps({"error": str(exc)}) + "\n"
@@ -549,6 +669,7 @@ def create_app(
                 "done_reason": reason, "done": True, "load_duration": int(load_s * 1e9),
             }
         up = _ollama_upstream(store, model, body, messages)
+        _note_num_ctx(body)
         return await ollama_reply(
             manager, name, "/v1/chat/completions", up,
             stream=body.get("stream", True) is not False, generate=False, keep_alive=keep_alive,
@@ -571,6 +692,7 @@ def create_app(
                 "done": True, "done_reason": reason, "load_duration": int(load_s * 1e9),
             }
         stream = body.get("stream", True) is not False
+        _note_num_ctx(body)
         if body.get("raw"):
             # Prompt already formatted by the caller: no chat template.
             up = {
@@ -607,6 +729,7 @@ def create_app(
         name = _name_from(body)
         inputs = _texts(body.get("input"), allow_tokens=True)
         result = await embed(manager, name, inputs, dimensions=body.get("dimensions"))
+        headers = result.pop("_headers")
         as_b64 = body.get("encoding_format") == "base64"
 
         def encode(vec):
@@ -614,7 +737,7 @@ def create_app(
                 return base64.b64encode(struct.pack(f"<{len(vec)}f", *vec)).decode()
             return vec
 
-        return {
+        out = {
             "object": "list",
             "data": [
                 {"object": "embedding", "index": i, "embedding": encode(v)}
@@ -623,6 +746,7 @@ def create_app(
             "model": name,
             "usage": {"prompt_tokens": result["prompt_eval_count"], "total_tokens": result["prompt_eval_count"]},
         }
+        return JSONResponse(out, headers=headers)
 
     audio.add_routes(app, settings, store, manager)  # before the /v1/{rest} catch-all
 
@@ -653,15 +777,27 @@ def create_app(
                 prompt_tokens=int(usage.get("prompt_tokens") or 0),
                 cached_tokens=int(t["cache_n"]) if "cache_n" in t else -1,
                 gen_tokens=int(usage.get("completion_tokens") or t.get("predicted_n") or 0),
-                gen_ms=float(t.get("predicted_ms") or 0),
+                gen_ms=float(t.get("predicted_ms") or 0), prompt_ms=float(t.get("prompt_ms") or 0),
             )
 
         if not up.get("stream"):
-            try:
+            _note_needs(up)
+
+            async def once():
                 async with manager.use(name, keep_alive, session=_session(up)) as lease:
                     reply = await lease.engine.request(path, lease.body(up))
                     lease.tokens = _usage_tokens(reply.get("usage"))
-                    headers = _window_header(lease)
+                    if lease.routed_from and isinstance(reply, dict):
+                        reply["model"] = _reported_name(manager, name, lease)
+                    return reply, _window_header(lease)
+
+            try:
+                try:
+                    reply, headers = await once()
+                except EngineError as exc:
+                    if not _worth_repeating(exc):
+                        raise
+                    reply, headers = await once()
             except Exception as exc:
                 record(None, str(exc)[:300])
                 raise
@@ -704,7 +840,9 @@ def create_app(
         name = _name_from(body)
         store.get(name)
         keep_alive = body.pop("keep_alive", None)
+        _note_needs(body)
         async with manager.use(name, keep_alive, session=_session(body)) as lease:
-            return JSONResponse(await lease.engine.request(f"/v1/{rest}", lease.body({**body, "model": name})))
+            return JSONResponse(await lease.engine.request(f"/v1/{rest}", lease.body({**body, "model": name})),
+                                headers=_routed_headers(lease))
 
     return app

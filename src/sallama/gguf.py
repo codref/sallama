@@ -1,14 +1,16 @@
-"""Read the key/value metadata at the start of a GGUF file.
+"""Read the key/value metadata at the start of a GGUF file, and how its
+tensors are spread over the layers (``read_tensors``).
 
-Only the header is read; tensors are not. Large arrays (the tokenizer's
+Only the header is read; tensor data is not. Large arrays (the tokenizer's
 vocabulary, ~150k strings) are skipped and reported as ``ArrayInfo`` so the
 result stays small enough for ``/api/show``.
 """
 
 from __future__ import annotations
 
+import re
 import struct
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import BinaryIO
 
@@ -92,6 +94,62 @@ def read_metadata(path: str | Path) -> dict:
             vtype = _read(f, "<I")
             meta[key] = _read_value(f, vtype)
         return meta
+
+
+@dataclass(frozen=True)
+class Tensors:
+    """Where a model's bytes are, for planning what goes on the GPU."""
+
+    experts: tuple[int, ...] = ()  # bytes of mixture-of-experts weights, per layer ((): a dense model)
+    recurrent: frozenset[int] = field(default_factory=frozenset)  # layers without a KV cache (state-space)
+    host: int = 0  # per-layer embeddings: llama-server keeps them in RAM
+
+    def offloaded(self, layers: int) -> int:
+        """Bytes ``--n-cpu-moe layers`` keeps in RAM (the first layers go first)."""
+        return sum(self.experts[:max(0, layers)])
+
+
+_LAYER = re.compile(r"blk\.(\d+)\.(.+)")
+
+
+def read_tensors(path: str | Path) -> Tensors:
+    path = Path(path)
+    with open(path, "rb") as f:
+        if f.read(4) != MAGIC:
+            raise GGUFError(f"{path} is not a GGUF file")
+        _read(f, "<I")
+        tensor_count, kv_count = _read(f, "<Q"), _read(f, "<Q")
+        align = 32
+        for _ in range(kv_count):
+            key = _read_string(f)
+            value = _read_value(f, _read(f, "<I"))
+            if key == "general.alignment":
+                align = int(value)
+        found = []
+        for _ in range(tensor_count):
+            name = _read_string(f)
+            f.seek(8 * _read(f, "<I") + 4, 1)  # dimensions, type
+            found.append((_read(f, "<Q"), name))
+        data = (f.tell() + align - 1) // align * align
+    # A tensor's size is the distance to the next one: right for every
+    # quantization, known to us or not.
+    found.sort()
+    ends = [offset for offset, _ in found[1:]] + [path.stat().st_size - data]
+    experts: dict[int, int] = {}
+    recurrent, host = set(), 0
+    for (offset, name), end in zip(found, ends):
+        m = _LAYER.match(name)
+        if m is None:
+            if name.startswith("per_layer_token_embd"):
+                host += end - offset
+            continue
+        layer, part = int(m[1]), m[2]
+        if "_exps" in part:
+            experts[layer] = experts.get(layer, 0) + end - offset
+        elif part.startswith("ssm_"):
+            recurrent.add(layer)
+    per_layer = tuple(experts.get(i, 0) for i in range(max(experts) + 1)) if experts else ()
+    return Tensors(per_layer, frozenset(recurrent), host)
 
 
 def architecture(meta: dict) -> str:

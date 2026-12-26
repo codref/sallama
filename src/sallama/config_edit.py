@@ -15,7 +15,11 @@ from pathlib import Path
 from ruamel.yaml import YAML
 from ruamel.yaml.scalarstring import DoubleQuotedScalarString
 
-from .config import SCHEDULER_KEYS, parse_bool, parse_keep_alive
+from .config import (
+    DEMOTE_MODES, SCHEDULER_KEYS, SUBSTITUTE_REPORTS, parse_bool, parse_ctx, parse_keep_alive, parse_kinds,
+    parse_ladder, parse_offload_mode, parse_substitutes,
+)
+from .layout import parse_offload
 from .scheduler import Rule, check_priority
 
 # What can be set per model, and when it takes effect.
@@ -28,6 +32,11 @@ SETTABLE = {
     "draft": "next_load",
     "pin": "now",
     "priority": "now",
+    "on_congestion": "now",
+    "substitutes": "now",
+    "cpu_fallback": "now",
+    "offload": "next_load",
+    "ctx_max": "now",
 }
 
 _DEVICE = re.compile(r"^(CUDA\d+)(,CUDA\d+)*$")
@@ -43,13 +52,15 @@ def validate(key: str, value):
     if value is None or value == "" or value == "default":
         return None
     if key == "device":
+        if str(value).strip().lower() == "cpu":
+            return "cpu"
         text = str(value).replace(" ", "").upper()
         if text in ("AUTO", "BOTH"):
             return "CUDA0,CUDA1"
         if text.isdigit():
             text = f"CUDA{text}"
         if not _DEVICE.match(text):
-            raise ValueError("device must look like CUDA0, CUDA1 or CUDA0,CUDA1")
+            raise ValueError("device must look like CUDA0, CUDA1, CUDA0,CUDA1 or cpu")
         return text
     if key in ("ctx_size", "parallel"):
         try:
@@ -62,13 +73,21 @@ def validate(key: str, value):
     if key == "keep_alive":
         seconds = parse_keep_alive(value, 0)  # raises on garbage
         return value if isinstance(value, str) else int(seconds) if seconds == int(seconds) else seconds
-    if key in ("draft", "pin"):
+    if key in ("draft", "pin", "cpu_fallback"):
         try:
             return parse_bool(value)
         except ValueError:
             raise ValueError(f"{key} must be on or off") from None
     if key == "priority":
         return check_priority(value)
+    if key == "on_congestion":
+        return ",".join(parse_ladder(value))
+    if key == "substitutes":
+        return ",".join(parse_substitutes(value)) or "off"
+    if key == "offload":
+        return parse_offload(value)
+    if key == "ctx_max":
+        return parse_ctx(value)
     if key == "extra_args":
         if isinstance(value, list):
             return [str(a) for a in value]
@@ -108,6 +127,24 @@ def validate_scheduler(key: str, value):
         return n
     if kind == "priority":
         return check_priority(value)
+    if kind == "ladder":
+        return ",".join(parse_ladder(value))
+    if kind == "kinds":
+        return ",".join(parse_kinds(value)) or "none"
+    if kind == "demote":
+        text = "off" if value is False else str(value).strip().lower()
+        if text not in DEMOTE_MODES:
+            raise ValueError(f"{key} must be one of: {', '.join(DEMOTE_MODES)}")
+        return text
+    if kind == "offload":
+        return parse_offload_mode(value)
+    if kind == "ctx":
+        return parse_ctx(value)
+    if kind == "report":
+        text = str(value).strip().lower()
+        if text not in SUBSTITUTE_REPORTS:
+            raise ValueError(f"{key} must be one of: {', '.join(SUBSTITUTE_REPORTS)}")
+        return text
     raise AssertionError(kind)
 
 
@@ -172,6 +209,31 @@ def set_scheduler_option(path: Path, key: str, value) -> object:
                 del doc["scheduler"]
         else:
             section[key] = stored
+    _write(path, y, doc)
+    return stored
+
+
+def set_watch_option(path: Path, key: str, value) -> object:
+    """The model watch (M9): ``enabled`` (on or off) or ``samples`` (how many requests to keep)."""
+    if key == "enabled":
+        stored: object = parse_bool(value)
+    elif key == "samples":
+        try:
+            stored = int(value)
+        except (TypeError, ValueError):
+            raise ValueError("samples must be a whole number") from None
+        if not 0 <= stored <= 500:
+            raise ValueError("samples must be between 0 and 500")
+    else:
+        raise ValueError(f"unknown watch setting {key!r}; one of: enabled, samples")
+    y, doc = _load(path)
+    section = doc.get("watch")
+    if not isinstance(section, dict):  # absent, or "watch: off"
+        off = section is not None and not parse_bool(section)
+        doc["watch"] = section = y.load("{}")
+        if off:
+            section["enabled"] = False
+    section[key] = stored
     _write(path, y, doc)
     return stored
 

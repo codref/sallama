@@ -10,6 +10,7 @@ Dashboard: deploy/monitoring/.
 from __future__ import annotations
 
 import time
+from collections import Counter
 
 from .stats import BUCKETS
 
@@ -101,6 +102,39 @@ def render(manager, gpus: list[dict], ram: dict) -> str:
              [({"event": e}, sc.get(e, 0)) for e in ("cpu_fallback", "oom_retry", "split_requests")])
     w.family("speech_chunks_total", "counter", "Pieces of split transcriptions.", [({}, sc.get("chunks", 0))])
 
+    # ── memory layouts (M7) ──────────────────────────────────────────────
+    if hasattr(manager, "offloaded_bytes"):
+        running = manager.running()
+        w.family("offloaded_bytes", "gauge", "Weights of loaded models that sallama keeps in RAM (experts).",
+                 [({"model": i.key}, manager.offloaded_bytes(i)) for i in running])
+        w.family("context_tokens", "gauge", "Context size of loaded models as they run now.",
+                 [({"model": i.key}, i.spec.ctx_size) for i in running if i.spec.ctx_size])
+
+    # ── memory congestion (M6) ───────────────────────────────────────────
+    cg = getattr(manager, "congestion", None)
+    if cg is not None:
+        w.family("congestion_total", "counter",
+                 "Memory congestion events, by model and reason (no_room, oom_retry, oom_failed, "
+                 "load_wait_timeout, work_oom, partial_offload, thrash, evicted_for, cpu_fallback, offloaded, restored_full, "
+                 "ctx_grown, ctx_refused).",
+                 [({"model": m, "reason": r}, n) for (m, r), n in sorted(cg.totals.items()) if r != "estimate"])
+        w.family("estimate_error_bytes", "gauge",
+                 "Measured minus estimated GPU memory of each model's last load, per GPU (positive: "
+                 "the estimate was low).",
+                 [({"model": m, "gpu": g}, b) for (m, g), b in sorted(cg.estimate_error.items())])
+        w.family("congestion_dropped_total", "counter", "Congestion events not written to disk.",
+                 [({}, cg.dropped)])
+        w.family("safety_margin_bytes", "gauge",
+                 "GPU memory kept free beyond the estimate (adaptive: what recent estimates missed by).",
+                 [({"gpu": g}, b) for g, b in sorted(manager.safety_margins(gpus).items())])
+        w.family("breaker_state", "gauge",
+                 "1 for each model instance whose circuit breaker is open or half-open (state label).",
+                 [({"model": b.key, "state": b.current(now)}, 1) for b in sorted(
+                     getattr(manager, "breakers", {}).values(), key=lambda b: b.key)])
+        w.family("speech_work_reserved_bytes", "gauge",
+                 "Working memory of running speech requests counted as taken but not used yet.",
+                 [({"gpu": g}, b) for g, b in sorted(manager.outstanding_work(gpus).items())])
+
     # ── loaded models ────────────────────────────────────────────────────
     loaded, vram, inflight, queue, slot_tokens = [], [], [], [], []
     for item in manager.running():
@@ -132,6 +166,15 @@ def render(manager, gpus: list[dict], ram: dict) -> str:
         parked_slots.append(({"model": model}, int(s.get("slots") or 0)))
     w.family("parked_bytes", "gauge", "Size of parked prompt caches.", parked_bytes)
     w.family("parked_slots", "gauge", "Parked prompt caches (slots).", parked_slots)
+
+    # ── better models (M9) ───────────────────────────────────────────────
+    watch = getattr(manager, "watch", None)
+    if watch is not None and watch.settings.watch.enabled:
+        levels = Counter(x["level"] for x in watch.findings())
+        w.family("better_models", "gauge", "Models the daily check found for us and nobody dismissed (level label).",
+                 [({"level": level}, levels.get(level, 0)) for level in ("update", "better", "look")])
+        w.family("watch_checked_timestamp_seconds", "gauge", "When the last check for better models ended.",
+                 [({}, watch.state["at"])] if watch.state["at"] else [])
 
     # ── hardware ─────────────────────────────────────────────────────────
     w.family("gpu_memory_used_bytes", "gauge", "GPU memory used (all processes).",

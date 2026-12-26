@@ -154,8 +154,10 @@ uv run sallama top
 Overview (GPUs, RAM, loaded models with queue, class, cache reuse and speed;
 warm models with parked caches), Models (hot/warm/cold; load, unload, reload,
 edit, pin with `P`, pull, delete), Requests (live list, filter by model or
-client), Config (priority rules, pins, scheduler settings) and Logs. The same
-actions as commands, for scripts:
+client), Config (priority rules, pins, scheduler settings), Logs,
+Congestion (what ran out of GPU memory and why, circuit breakers, safety
+margins, recommendations; `b` closes a breaker, `A` applies a
+recommendation) and Watch (better models). The same actions as commands, for scripts:
 
 ```bash
 uv run sallama set gemma4:e4b-it-qat ctx_size 16k
@@ -164,8 +166,60 @@ uv run sallama pin qwen3-embedding:0.6b          # always loaded, never evicted
 uv run sallama priority add --client pawn-memory batch
 uv run sallama priority set --model qwen3-embedding:0.6b batch
 uv run sallama scheduler cooldown 1h             # show all: `scheduler`
+uv run sallama congestion                        # last 24 h; --since 1h, show MODEL
+uv run sallama congestion apply qwen3-embedding:0.6b   # move it to the CPU, as recommended
 uv run sallama config
 ```
+
+**Where the time goes.** `sallama history` reads the request log: per model,
+the time spent reading prompts and writing, prompt text that had to be read
+again and why (the model was reloaded, another conversation took its slot,
+...), speed by number of busy slots, and how many parked caches came back. It
+is kept 90 days in `~/.local/share/sallama/requests.db`, without any text:
+only salted hashes, counts and timings (`sallama scheduler request_log_days 0`
+stops it).
+
+```bash
+sallama history --since 168h
+```
+
+**Learning from it.** From that log sallama measures how fast each model
+reads and writes, and how often a parked conversation comes back. By default
+(`self_tune: suggest`) it only keeps score: `sallama history` shows how many
+caches were not worth parking and the seconds that would have saved. To follow
+the learned rule, `sallama scheduler self_tune apply`; it stops following it
+while it does worse than parking everything. `off` uses fixed rules only.
+
+The same setting covers the number of slots of a chat model. When requests
+keep waiting for a slot, and writing gets faster in all with every slot busy,
+it advises one more (up to `slots_max`). With `apply` it makes the change while
+the model is idle, with a larger context if needed, and takes it back if it did
+not help. A `parallel` you set yourself is never changed.
+
+Each night, when idle, it also replays the log of the last weeks with other
+values of `keep_alive`, `min_residency` and `offload_protect`, and reports one
+that would have saved time on days it was not chosen on (`sallama tune` does it
+now). With `apply` it uses it, and goes back if real use gets worse.
+
+**Better models.** Once a day sallama asks public lists (Arena's human votes,
+Hugging Face's leaderboards and GGUF repositories, MTEB, the open ASR
+leaderboard, Ollama's registry) whether something would serve you better than
+what you use. It must run on this engine, fit your cards and keep the tools,
+images and context you use. A maker's own scores are at most "worth a look".
+
+```bash
+sallama watch                    # what it found, why, and the command to pull it
+sallama watch run                # check now, about half a minute
+sallama watch dismiss 2          # hide one until its next version
+sallama watch trial 1            # pull it and ask it and yours the same questions
+sallama watch off
+```
+
+Nothing is pulled or replaced by itself. Your models are named to nobody but the
+registry each came from. A trial can also use your own requests: `sallama watch
+samples 20` keeps the text of the last 20 chat requests in
+`~/.local/share/sallama/samples.jsonl` (off by default; `samples 0` deletes
+them). In the terminal UI: tab 7.
 
 **Scheduling.** Each request gets a class: `speech` > `interactive` > `helper`
 > `batch`, from the `X-Sallama-Priority` header, else the first matching rule
@@ -177,6 +231,58 @@ worth keeping (reload cost × recent use ÷ memory freed); pinned, busy and
 just-loaded models stay. Unloading a chat model saves its slots' prompt
 caches to `/dev/shm` and loading it again restores them, so conversations keep
 their cache (kept 30 min; across server restarts too).
+
+**When a model does not fit.** Every time a load meets the limits of GPU
+memory the server records why (needed and free memory per GPU when it
+decided and when the engine failed, what it unloaded, what stood in the way,
+memory held by other processes, estimate vs measured), in
+`~/.local/share/sallama/congestion/` and `sallama_congestion_total`. Running
+speech requests reserve the memory they will grow to, and the margin kept
+free follows how far recent estimates were off. Then, in the order of
+`on_congestion`: **substitute** (an already loaded model listed in the
+model's `substitutes`, or `auto`: same architecture, not larger; checked for
+context window, vision and tools; reported in `X-Sallama-Served-By`),
+**cpu** (models allowed on the CPU: embeddings up to 2 GB by default, or
+`cpu_fallback: true`), **refuse** (503 with `Retry-After`). A model whose
+loads keep failing is refused at once by its circuit breaker for a while,
+and one that keeps meeting congestion is recommended for the CPU
+(`auto_demote: suggest`; `apply` moves it). On the CPU a model holds no GPU
+memory at all.
+
+**More models loaded, longer contexts.** Before any of the above, a
+mixture-of-experts model (gemma4:26b, qwen4:35b-a3b) that would push out a
+model used in the last 10 minutes goes on one GPU with just enough of its
+experts in RAM instead, slower to write but loaded beside the others; it
+moves back when there is room and nobody waits for it. Dense models are never
+split this way (they would run several times slower). Chat contexts start at
+their configured size and double when a request needs more, up to `ctx_max`
+(128k) or the model's own limit: the conversation's cache is parked and
+restored, so only the new text is read. The size lasts until the model
+unloads. `/api/show` reports `context_window` (now) and `context_window_max`
+(what it can grow to here); a client that trims its prompts to the first
+should use the second. Settings of yours win: a model with its own two-GPU
+`device`, or `--n-cpu-moe` in `extra_args`, is left as it is.
+
+```bash
+sallama scheduler offload off          # or auto (default)
+sallama scheduler ctx_max 32k          # contexts no longer grow
+sallama set gemma4:26b offload 12      # always the experts of 12 layers in RAM
+sallama set gemma4:26b ctx_max 256k
+```
+
+**Models llama-server cannot run** come as modules, each with an environment
+of its own. The first is Neutrino-2 (Fermion Research; NVIDIA, text only,
+131k context). Read its licence, accept it in the config, then install:
+
+```yaml
+modules:
+  accept_licenses: [neutrino]
+```
+```bash
+sallama module install neutrino        # a pinned version; never upgraded by itself
+sallama pull neutrino-2                # 4.9 GB; reuses ~/.fermion/models
+```
+It serves one request at a time, so that its prompt cache works.
 
 Speculative decoding is on for models that ship a draft model (gemma4:26b:
 ~1.5x faster); `sallama set <model> draft off` disables it.
@@ -213,7 +319,23 @@ scheduler:
   cooldown: 30m             # parked caches and warm weights kept this long
   park_ram_gb: 16
   page_cache_gb: 48
+  on_congestion: substitute,cpu,refuse
+  breaker_threshold: 3      # failed loads in breaker_window (10m) refuse it for breaker_cooldown (60s)
+  auto_demote: suggest      # off, suggest, apply
+  self_tune: suggest        # off, suggest, apply: rules learned from the request log
+  slots_max: 4              # most slots self_tune gives a chat model
+  offload: auto             # experts in RAM rather than unload a model in use; off
+  offload_max_ram_gb: 48
+  offload_protect: 10m      # used this recently: in use
+  ctx_max: 128k             # chat contexts grow on demand up to this
+watch:                      # or "watch: off"
+  samples: 0                # chat requests kept, with their text, to try models on
+  models:                   # whose scores stand for a model that does not say what it was made from
+    "my-tune:9b": Qwen/Qwen3.5-9B
 ```
+Per model, when it cannot be loaded: `substitutes: auto` (or a list),
+`cpu_fallback: true`, `on_congestion: refuse`. `auto` never picks a medical
+model for another, nor another for it; a list may.
 
 Chat models default to GPU0, 32k context shared by 2 slots, 8-bit KV cache;
 over 13 GB, both GPUs (more spills to RAM). Embedding models: GPU1, 8k.

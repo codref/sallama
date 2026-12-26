@@ -10,6 +10,7 @@ import asyncio
 import contextlib
 import json
 import os
+import re
 import socket
 import time
 from collections.abc import AsyncIterator
@@ -33,6 +34,26 @@ class OutOfMemory(EngineError):
     """The model did not fit in the memory left on its device(s)."""
 
 
+class ImageOutOfMemory(OutOfMemory):
+    """The model fitted, the part that reads images (or sound) did not."""
+
+
+class EngineCrashed(EngineError):
+    """The engine died before it answered: the same request may be sent again
+    to a new one."""
+
+
+class ModelUnavailable(OutOfMemory):
+    """The model cannot be loaded now (M6): it failed to fit, or its circuit
+    breaker is open. HTTP 503 with Retry-After and code model_unavailable."""
+
+    def __init__(self, message: str, *, retry_after: float = 30.0, reason: str = ""):
+        super().__init__(message)
+        self.retry_after = max(1, int(retry_after + 0.999))
+        self.reason = reason
+        self.congestion_recorded = True
+
+
 _OOM_MARKERS = ("out of memory", "unable to allocate", "failed to allocate", "failed to fit")
 
 
@@ -45,6 +66,24 @@ def load_error(name: str, code: int | None, log_tail: str) -> EngineError:
     if any(m in text for m in _OOM_MARKERS):
         return OutOfMemory(f"{name} does not fit in free GPU memory ({detail})")
     return EngineError(f"llama-server for {name} exited (code {code}): {detail}")
+
+
+def image_part_failed(log_text: str) -> str:
+    """The error when the image (or audio) part of a model found no memory for
+    its work, else "". llama-server goes on without a word, answers text, and
+    crashes on the first image (2026-12-25; medgemma2:26b lacked 4 MB of 151).
+
+    Only between the end of the main model's start and "loaded multimodal
+    model": a failed buffer before that is retried or ends the engine."""
+    head, found, _ = log_text.rpartition("loaded multimodal model")
+    if not found:
+        return ""
+    part = head.rpartition("threadpool init")[2]
+    failed = [line.split(" E ", 1)[-1].strip() for line in part.splitlines() if "failed to allocate" in line]
+    return "; ".join(dict.fromkeys(failed))
+
+
+_OFFLOAD = re.compile(r"offloaded (\d+)/(\d+) layers to GPU")
 
 
 class UpstreamError(EngineError):
@@ -89,19 +128,42 @@ class ModelSpec:
     # it would clear idle slots on every new task (with --kv-unified), and a
     # cleared slot cannot be parked or kept for its conversation.
     own_slots: bool = False
-    # Speech models (speech.py): which worker backend, and the model it loads.
+    # Mixture-of-experts models: how many layers keep their experts in RAM
+    # (M7, layout.py). 0: none, or whatever extra_args say.
+    cpu_moe: int = 0
+    # The part that reads images runs on the CPU: the last resort when it does
+    # not fit next to the model. Slower for images only.
+    image_cpu: bool = False
+    # Speech models (speech.py) and module models (modules.py): which worker
+    # backend or module, and the model it loads.
     backend: str = ""
     source: str = ""
 
     def fingerprint(self, engine: str = "") -> str:
         """Identifies the KV layout: a parked cache restores only into an
-        engine started with the same weights, context, slots, KV type and
-        build. The GPU does not matter (saved state is host format)."""
+        engine started with the same weights, KV type and build. Not the GPU,
+        the context size or what is offloaded: saved state is host format (M7
+        phase 0: saved at 32k, restored at 64k with other experts in RAM, 7914
+        of 7919 tokens reused). Nor the number of slots, which share one KV
+        pool (M8 phase 3: saved with 2, restored with 3, 603 of 614)."""
+        return self._hash([str(self.weights), str(self.draft or ""), str(self.projector or ""),
+                           _without_flag(self.extra_args, *SPLIT_FLAGS), engine])
+
+    def memory_id(self, engine: str = "") -> str:
+        """Identifies what the engine takes on a GPU, for measured memory."""
+        key = [str(self.weights), self.ctx_size, self.parallel, str(self.draft or ""),
+               str(self.projector or ""), self.extra_args, engine]
+        if self.cpu_moe:
+            key.append(self.cpu_moe)
+        if self.image_cpu:
+            key.append("image_cpu")
+        return self._hash(key)
+
+    @staticmethod
+    def _hash(key: list) -> str:
         import hashlib
 
-        key = json.dumps([str(self.weights), self.ctx_size, self.parallel, str(self.draft or ""),
-                          str(self.projector or ""), self.extra_args, engine], sort_keys=True)
-        return hashlib.sha1(key.encode()).hexdigest()[:12]
+        return hashlib.sha1(json.dumps(key, sort_keys=True).encode()).hexdigest()[:12]
 
     @property
     def ctx_per_slot(self) -> int:
@@ -110,6 +172,30 @@ class ModelSpec:
         if self.kind != "embedding":
             return self.ctx_size
         return max(1, self.ctx_size // max(1, self.parallel))
+
+
+CRASH_WAIT = 15.0  # seconds a crashing engine may take to be gone
+
+# How to split over several GPUs: means nothing on one (a layout may move a
+# model with a configured split to a single card).
+SPLIT_FLAGS = ("--tensor-split", "-ts")
+# With experts in RAM, large prompt batches are worth it: the experts are sent
+# to the GPU once per batch (gemma4:26b, 15 layers: prompts 653 -> 1567
+# tok/s, for 400 MB more on the GPU). They change nothing for the writing
+# speed, nor for models fully on the GPU.
+OFFLOAD_ARGS = ["--batch-size", "2048", "--ubatch-size", "2048"]
+
+
+def _without_flag(args: list[str], *names: str) -> list[str]:
+    out, skip = [], False
+    for a in args:
+        if skip:
+            skip = False
+        elif a in names:
+            skip = True
+        elif not a.startswith(tuple(n + "=" for n in names)):
+            out.append(a)
+    return out
 
 
 def _die_with_parent() -> None:
@@ -144,6 +230,11 @@ def device_env(device: str | None) -> tuple[dict[str, str], str | None]:
     env = {"CUDA_DEVICE_ORDER": "PCI_BUS_ID"}
     if not device:
         return env, None
+    if device.strip().lower() == "cpu":
+        # No GPU at all: with any visible, llama-server would still open a
+        # CUDA context (a few hundred MB) on each, unseen by the scheduler.
+        env["CUDA_VISIBLE_DEVICES"] = ""
+        return env, "none"
     ids = [d.strip().upper().removeprefix("CUDA") for d in device.split(",") if d.strip()]
     if not all(i.isdigit() for i in ids):
         return env, device  # something else (e.g. Vulkan0): pass through
@@ -181,6 +272,8 @@ def build_argv(spec: ModelSpec, binary: str, port: int) -> list[str]:
         argv += ["--kv-unified", "--jinja"]
     if spec.projector:
         argv += ["--mmproj", str(spec.projector)]
+        if spec.image_cpu:
+            argv.append("--no-mmproj-offload")
     if spec.slot_dir:
         argv += ["--slot-save-path", str(spec.slot_dir)]
     if spec.own_slots:
@@ -191,7 +284,12 @@ def build_argv(spec: ModelSpec, binary: str, port: int) -> list[str]:
         # the engine aborts. gemma4:26b: 116 -> 169-193 tok/s, ~60% accepted.
         argv += ["--model-draft", str(spec.draft), "--spec-type", "draft-mtp",
                  "--spec-draft-n-max", str(spec.draft_tokens)]
-    return argv + list(spec.extra_args)
+    extra = list(spec.extra_args)
+    if spec.cpu_moe:
+        argv += ["--n-gpu-layers", "99", "--n-cpu-moe", str(spec.cpu_moe), *OFFLOAD_ARGS]
+    if spec.device and "," not in spec.device:
+        extra = _without_flag(extra, *SPLIT_FLAGS)
+    return argv + extra
 
 
 class LlamaServer:
@@ -205,6 +303,7 @@ class LlamaServer:
         self.load_seconds = 0.0
         self._client: httpx.AsyncClient | None = None
         self._log_start = 0
+        self._stopping = False
 
     @property
     def base_url(self) -> str:
@@ -258,11 +357,23 @@ class LlamaServer:
             try:
                 resp = await self._client.get("/health", timeout=2.0)
                 if resp.status_code == 200:
-                    return
+                    break
             except httpx.TransportError:
                 pass
             await asyncio.sleep(0.2)
-        raise EngineError(f"{self.spec.name} did not load within {timeout:.0f}s:\n{self.log_tail()}")
+        else:
+            raise EngineError(f"{self.spec.name} did not load within {timeout:.0f}s:\n{self.log_tail()}")
+        if self.spec.projector and not self.spec.image_cpu:
+            failed = image_part_failed(self.log_tail(2000))
+            if failed:
+                raise ImageOutOfMemory(f"the image part of {self.spec.name} does not fit in free GPU memory ({failed})")
+
+    def offload(self) -> tuple[int, int] | None:
+        """(layers on the GPU, layers in all) from this start's log, as
+        llama-server prints them ("offloaded 30/49 layers to GPU"); None if
+        it did not say. Fewer than all: --fit put the rest in RAM."""
+        found = _OFFLOAD.findall(self.log_tail(2000))
+        return (int(found[-1][0]), int(found[-1][1])) if found else None
 
     def log_tail(self, lines: int = 20) -> str:
         """Last lines written since this start (the file keeps older runs)."""
@@ -274,7 +385,25 @@ class LlamaServer:
             return ""
         return "\n".join(text.splitlines()[-lines:])
 
+    async def _lost(self, exc: httpx.TransportError) -> EngineError:
+        """What a broken connection to the engine means. A process that
+        crashes lives on while its core is written (0.2 to a few seconds) and
+        holds its GPU memory until then, so its end is waited for."""
+        if isinstance(exc, httpx.TimeoutException):
+            return EngineError(f"{self.spec.name} did not answer in time")
+        if self._stopping or self.proc is None:
+            return EngineError(f"{self.spec.name} was unloaded while it worked on this request")
+        try:
+            code = await asyncio.wait_for(self.proc.wait(), CRASH_WAIT)
+        except asyncio.TimeoutError:
+            return EngineError(f"lost the connection to the engine of {self.spec.name}: {exc}")
+        if self._stopping:
+            return EngineError(f"{self.spec.name} was unloaded while it worked on this request")
+        last = self.log_tail(1).strip()
+        return EngineCrashed(f"the engine of {self.spec.name} crashed (code {code}){f': {last[:200]}' if last else ''}")
+
     async def stop(self) -> None:
+        self._stopping = True
         if self._client is not None:
             await self._client.aclose()
             self._client = None
@@ -316,7 +445,10 @@ class LlamaServer:
 
         ``inputs`` items are strings or token-id lists.
         """
-        resp = await self._client.post("/v1/embeddings", json={"input": inputs})
+        try:
+            resp = await self._client.post("/v1/embeddings", json={"input": inputs})
+        except httpx.TransportError as exc:
+            raise await self._lost(exc) from exc
         if resp.status_code >= 400:
             text = resp.text
             if "too large" in text or "exceed" in text:
@@ -328,7 +460,10 @@ class LlamaServer:
         return [d["embedding"] for d in data], int(usage.get("prompt_tokens", 0))
 
     async def request(self, path: str, body: dict) -> dict:
-        resp = await self._client.post(path, json=body)
+        try:
+            resp = await self._client.post(path, json=body)
+        except httpx.TransportError as exc:
+            raise await self._lost(exc) from exc
         if resp.status_code >= 400:
             raise UpstreamError(resp.status_code, _error_message(resp.text))
         return resp.json()
@@ -339,8 +474,15 @@ class LlamaServer:
         byte reaches the client. Leaving the block closes the connection,
         which makes llama-server stop generating.
         """
-        async with self._client.stream("POST", path, json=body) as resp:
-            if resp.status_code >= 400:
-                text = (await resp.aread()).decode(errors="replace")
-                raise UpstreamError(resp.status_code, _error_message(text))
-            yield resp
+        answering = False
+        try:
+            async with self._client.stream("POST", path, json=body) as resp:
+                if resp.status_code >= 400:
+                    text = (await resp.aread()).decode(errors="replace")
+                    raise UpstreamError(resp.status_code, _error_message(text))
+                answering = True
+                yield resp
+        except httpx.TransportError as exc:
+            if answering:
+                raise
+            raise await self._lost(exc) from exc

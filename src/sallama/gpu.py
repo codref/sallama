@@ -29,12 +29,17 @@ def vram_by_pid() -> dict[int, int]:
 
 def gpu_status() -> list[dict]:
     """Per GPU: index, name, memory used/total (bytes), utilisation %, °C, and
-    the process ids on it."""
+    the process ids on it.
+
+    ``total`` is what programs can use: used + free. The driver keeps some of
+    the card for itself (370 MiB on both here), in neither; counted as free,
+    it let models be placed where they did not fit (2026-12-25)."""
     if not shutil.which("nvidia-smi"):
         return []
     try:
         gpus = subprocess.run(
-            ["nvidia-smi", "--query-gpu=index,uuid,name,memory.used,memory.total,utilization.gpu,temperature.gpu",
+            ["nvidia-smi", "--query-gpu=index,uuid,name,memory.used,memory.free,memory.total,"
+             "utilization.gpu,temperature.gpu",
              "--format=csv,noheader,nounits"],
             capture_output=True, text=True, timeout=5, check=True,
         ).stdout
@@ -47,9 +52,9 @@ def gpu_status() -> list[dict]:
     out, by_uuid = [], {}
     for line in gpus.splitlines():
         parts = [x.strip() for x in line.split(",")]
-        if len(parts) != 7:
+        if len(parts) != 8:
             continue
-        idx, uuid, name, used, total, util, temp = parts
+        idx, uuid, name, used, free, total, util, temp = parts
 
         def num(x):
             try:
@@ -57,9 +62,10 @@ def gpu_status() -> list[dict]:
             except ValueError:
                 return None
 
+        usable = num(used) + num(free) if None not in (num(used), num(free)) else num(total) or 0
         gpu = {
             "index": int(idx), "name": name.replace("NVIDIA GeForce ", ""),
-            "used": (num(used) or 0) * 1024 * 1024, "total": (num(total) or 0) * 1024 * 1024,
+            "used": (num(used) or 0) * 1024 * 1024, "total": usable * 1024 * 1024,
             "util": num(util), "temp": num(temp), "pids": {},
         }
         out.append(gpu)

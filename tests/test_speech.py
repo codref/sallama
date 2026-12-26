@@ -11,8 +11,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from sallama import audio, chunks, speech
+from sallama.admin import create_admin_app
 from sallama.api import create_app
-from sallama.config import Settings, load_settings
+from sallama.config import ModelSettings, Settings, load_settings
 from sallama.engine import ModelSpec
 from sallama.manager import ModelManager
 from sallama.names import ModelName
@@ -480,6 +481,9 @@ def test_out_of_memory_moves_to_the_next_device(setup):
         assert r.status_code == 200 and r.headers["X-Sallama-Device"] == "cpu"
         assert manager.speech_counters["oom_retry"] == 2  # CUDA1, then CUDA0, then the CPU
         assert manager.speech_counters["cpu_fallback"] == 1
+        events = [(e.model, e.reason, e.device) for e in manager.congestion.recent]
+        assert [r for _, r, _ in events] == ["work_oom", "work_oom", "cpu_fallback"]  # M6: recorded with cause
+        assert events[-1][2] == "cpu" and "GPUs tried" in manager.congestion.recent[-1].detail
         settings.speech.cpu_fallback = False
         r = c.post("/v1/audio/transcriptions", files=files)
         assert r.status_code >= 500 and "out of memory" in r.text
@@ -517,6 +521,62 @@ def test_work_memory_decides_the_placement(setup):
     assert asyncio.run(manager.speech_options(model, 300, "gpu", only_fitting=True)) == ["CUDA0"]
     # Saved for the next start.
     assert ModelManager(settings, store, engine_factory=FakeWorker).work_need(PARAKEET, 60) == int(0.5e9 * 1.25)
+
+
+def test_work_memory_has_a_fixed_part(setup):
+    """Short clips do not set the rate for long ones (parakeet, 2026-12-24:
+    90 MB for 2.8 s made 12 GB for 5 minutes)."""
+    from sallama.manager import fit_work
+
+    mb = 10**6
+    clips = [(3.2, 44 * mb), (6.4, 44 * mb), (8.1, 54 * mb), (10.8, 73 * mb), (12.9, 86 * mb), (2.8, 90 * mb)]
+    assert all(fit_work(clips, s) >= b for s, b in clips)  # covers what was seen
+    assert fit_work(clips, 5) < 130 * mb
+    assert 1 * 10**9 < fit_work(clips, 300) < 4 * 10**9
+    assert fit_work(clips, 60) < fit_work(clips, 120) < fit_work(clips, 300)
+    assert fit_work([], 5) is None and fit_work([(60, mb)], 30) == mb
+    assert fit_work([(10, 5 * mb), (100, 100 * mb)], 10) >= 5 * mb  # the line would start below zero
+
+
+def test_out_of_memory_is_a_bound_not_a_measurement(setup):
+    settings, store, manager = setup
+    gb = 10**9
+    manager.record_work(PARAKEET, 60, gb // 2)
+    for _ in range(5):  # failing again and again teaches the same thing
+        manager.record_work(PARAKEET, 1488, 12 * gb, oom=True)
+    assert manager.work_need(PARAKEET, 1488) == int(gb / 2 * 1488 / 60 * 1.25)
+    assert manager.work_need(PARAKEET, 60) == int(gb / 2 * 1.25)  # shorter audio: not concerned
+    manager.record_work(PARAKEET, 100, 12 * gb, oom=True)
+    assert manager.work_need(PARAKEET, 200) == 12 * gb + 1
+    manager.record_work(PARAKEET, 200, 2 * gb)  # it fitted in less: the failures had another cause
+    assert manager.work_need(PARAKEET, 200) < 3 * gb
+    manager.work[PARAKEET] = [[100, 12 * gb, 0]]  # long ago
+    assert manager.work_need(PARAKEET, 200) is None
+    assert ModelManager(settings, store, engine_factory=FakeWorker).work[PARAKEET]
+
+
+def test_measurements_larger_than_the_cards_are_dropped(setup):
+    import asyncio
+
+    settings, store, manager = setup
+    manager._gpu_reader = lambda: _gpus(free1=12)
+    manager.work[PARAKEET] = [[9.55, 40_000_000], [1488.0, 22 * 10**9], [1488.0, 27 * 10**9]]
+    asyncio.run(manager.speech_options(store.get("stt/parakeet-tdt-0.6b-v3"), 120))
+    assert manager.work[PARAKEET] == [[9.55, 40_000_000]]
+
+
+def test_a_pin_holds_only_the_default_instance(setup):
+    settings, store, manager = setup
+    settings.models[PARAKEET] = ModelSettings(pin=True)
+    files = {"file": ("a.wav", b"x", "audio/wav")}
+    with TestClient(create_app(settings, store, manager)) as c:
+        for headers in ({}, {"X-Sallama-Device": "cpu"}):
+            assert c.post("/v1/audio/transcriptions", files=files, headers=headers).status_code == 200
+        keep = {k: item.keep_alive for k, item in manager._loaded.items()}
+        assert keep[PARAKEET] == -1 and keep[f"{PARAKEET}@cpu"] == 600
+        admin = TestClient(create_admin_app(settings, store, manager))
+        assert admin.post("/admin/config/reload").status_code == 200  # sets keep_alive again
+        assert manager._loaded[f"{PARAKEET}@cpu"].keep_alive > 0
 
 
 def test_worker_reports_work(setup):
@@ -711,3 +771,27 @@ def test_command_models_are_never_the_default(setup):
     assert speech.resolve(store, "", "stt").name.display == PARAKEET
     assert speech.resolve(store, "medium", "stt").name.display == "stt/whisper-medium:latest"
     assert speech.resolve(store, "stt/faster-whisper-medium", "stt").name.display == "stt/faster-whisper-medium:latest"
+
+
+def test_running_request_reserves_its_working_memory(setup):
+    """M6: while a long request runs on a GPU, the memory it will grow to
+    counts as taken; released when it ends."""
+    settings, store, _ = setup
+    seen = []
+
+    class Watching(FakeWorker):
+        async def call(self, path, **kw):
+            seen.append({k: dict(l.work_reserved) for k, l in manager._loaded.items()})
+            return await super().call(path, **kw)
+
+    manager = ModelManager(settings, store, engine_factory=Watching)
+    manager._gpu_reader = lambda: _gpus(free1=12, free0=12)
+    name = speech.resolve(store, "diarize/nemotron-3", "diarize", {}).name.display
+    manager.record_work(name, 900, 3 * 10**9)
+    with TestClient(create_app(settings, store, manager)) as c:
+        r = c.post("/v1/audio/diarize", files={"file": ("m.wav", b"SECONDS=900", "audio/wav")})
+        assert r.status_code == 200 and r.headers["X-Sallama-Device"] != "cpu"
+    [during] = seen
+    [(key, reserved)] = during.items()
+    assert key.startswith(name) and sum(reserved.values()) == manager.work_need(name, 900)
+    assert all(not l.work_reserved for l in manager._loaded.values())  # released
